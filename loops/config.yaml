@@ -1,5 +1,5 @@
 name: Loops
-version: "0.13.2"
+version: "0.14.0"
 slug: loops
 description: Nightly health checks of Home Assistant, and the automations people undo by hand
 url: https://github.com/heidrickla/ha-loops
@@ -25,6 +25,7 @@ schema:
   notify_target: str?
   override_window_s: int(30,3600)?
   backup_max_age_days: int(1,90)?
+  backup_sweep_days: int(1,90)?
   disk_warn_percent: int(50,99)?
   unavailable_warn_delta: int(1,1000)?
   log_lines: int(100,5000)?

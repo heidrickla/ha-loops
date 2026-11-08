@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.14.0
+
+- Backup sweep, off until `backup_sweep_days` is set. Each night it removes the backups the automatic schedule did not make (hand-named, update backups) that are older than that many days, only on this machine and not named `keep-...`, one `backup/delete` per backup id, and confirms each is gone from the Supervisor's list. It removes nothing unless an automatic backup from the last two days reached a location off the machine. Removals are named in the findings and the phone summary.
+- `GET /api/backup_sweep.json` is the sweep's dry run.
+
 ## 0.13.2
 
 - A template that calls a method on a variable, such as `lock.split('.')`, is no longer read as a reference to a missing entity.

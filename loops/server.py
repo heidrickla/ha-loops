@@ -29,9 +29,10 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import backups
 import checks
 import collector as col
 import controller as ctl
@@ -41,7 +42,7 @@ import overrides as ov
 import page
 from zoneinfo import ZoneInfo
 
-VERSION = "0.13.2"
+VERSION = "0.14.0"
 LOG = logging.getLogger("loops")
 # The Supervisor (the ingress gateway) and Core on the Supervisor network.
 FIXED_PEERS = ("172.30.32.1", "172.30.32.2")
@@ -205,6 +206,24 @@ class Loops:
         except Exception as err:
             return [checks.finding("network", "warn", f"check network failed: {type(err).__name__}: {err}")], None
 
+    def backup_sweep(self, now: dt.datetime) -> list[dict]:
+        days = int(self.options.get("backup_sweep_days") or 0)
+        if not days:
+            return []
+        try:
+            with self.socket() as ws:
+                return backups.sweep(ws, lambda: [b.get("slug") for b in self.api.get("/backups/info").get("backups", [])], days, now)
+        except Exception as err:
+            return [checks.finding("backup_sweep", "warn", f"Backup sweep failed: {type(err).__name__}: {err}")]
+
+    def backup_plan(self, days: int | None = None) -> dict:
+        """The sweep's dry run: what it would remove now, removing nothing."""
+        configured = int(self.options.get("backup_sweep_days") or 0)
+        days = days or configured or backups.DEFAULT_DAYS
+        with self.socket() as ws:
+            p = backups.plan(ws.call("backup/info")["backups"], days, self.now())
+        return {"enabled": bool(configured), **p}
+
     def run_once(self) -> dict:
         with self.lock:
             started = time.monotonic()
@@ -227,6 +246,7 @@ class Loops:
             findings += out
             if net is not None:
                 new_state["network"] = net
+            findings += self.backup_sweep(now)
             optional = {**new_state.pop("optional", {}), **self.optional()}
             counts = {s: sum(1 for f in findings if f["severity"] == s) for s in ("action", "warn", "info")}
             run = {
@@ -248,7 +268,11 @@ class Loops:
 
     def optional(self) -> dict[str, str]:
         """The checks that need a service of their own: on once its option is set, silent when off."""
-        return {"unifi_network": nw.status(self.options), "hvac_per_degree_day": "on" if self.options.get("hvac_zones") else "off"}
+        return {
+            "unifi_network": nw.status(self.options),
+            "hvac_per_degree_day": "on" if self.options.get("hvac_zones") else "off",
+            "backup_sweep": "on" if self.options.get("backup_sweep_days") else "off",
+        }
 
     def notify(self, run: dict) -> None:
         target = (self.options.get("notify_target") or "").strip()
@@ -258,8 +282,8 @@ class Loops:
         top = sorted(run["findings"], key=lambda f: {"action": 0, "warn": 1, "info": 2}.get(f["severity"], 3))
         lines = [f"{c['action']} action, {c['warn']} warn, {c['info']} info; {run['overrides']} overrides yesterday"]
         lines += [f"- {f['title']}" for f in top[:4]]
-        # The memory review and the options collector have their own lines, so a busy night does not push them out of the top four.
-        lines += [f"- {f['title']}" for f in top[4:] if f["check"] in ("memory_review", "options_collector") or f["check"].startswith("network")]
+        # The memory review, the options collector and the backup sweep have their own lines, so a busy night does not push them out of the top four.
+        lines += [f"- {f['title']}" for f in top[4:] if f["check"] in ("memory_review", "options_collector", "backup_sweep") or f["check"].startswith("network")]
         code = self.api.post_core(f"/services/notify/{target}", {"title": "Loops: nightly checks", "message": "\n".join(lines)})
         if code >= 300:
             LOG.warning("notify %s answered %s", target, code)
@@ -337,6 +361,22 @@ def make_handler(loops: Loops, fixed_peers: tuple[str, ...] = FIXED_PEERS):
                 self._send(200, json.dumps(doc).encode(), "application/json")
             elif path == "/api/network.json":
                 self._send(200, json.dumps(loops.store.state().get("network")).encode(), "application/json")
+            elif path == "/api/backup_sweep.json":
+                query = parse_qs(urlsplit(self.path).query)
+                try:
+                    days = int(query["days"][0]) if "days" in query else None
+                    if days is not None and not 1 <= days <= 90:
+                        raise ValueError(days)
+                except ValueError:
+                    self._send(400, b"days is 1 to 90\n", "text/plain; charset=utf-8")
+                    return
+                try:
+                    doc = loops.backup_plan(days)
+                except Exception as err:
+                    # A plan that could not be read must not look like an empty one.
+                    self._send(502, json.dumps({"error": type(err).__name__}).encode(), "application/json")
+                    return
+                self._send(200, json.dumps(doc).encode(), "application/json")
             elif path == "/api/history.json":
                 self._send(200, json.dumps(loops.store.history()).encode(), "application/json")
             elif path in ("/", "/index.html"):

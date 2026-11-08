@@ -50,6 +50,7 @@ Only `run_at` and `notify_target` show in the form; the rest are under "Show unu
 | `notify_target` | empty | notify service for the summary; empty sends nothing |
 | `override_window_s` | 300 | a manual change this soon after an automation's counts as an override |
 | `backup_max_age_days` | 7 | a newest backup holding Home Assistant older than this is a finding |
+| `backup_sweep_days` | empty | turns the backup sweep on: backups the automatic schedule did not make, only on this machine, not named `keep-...` and older than this are removed each night, while an automatic backup from the last two days reached a location off the machine |
 | `disk_warn_percent` | 85 | host disk threshold |
 | `unavailable_warn_delta` | 25 | this many more unavailable entities than the last run is a warning |
 | `log_lines` | 500 | Core log lines scanned |
@@ -72,7 +73,7 @@ Only `run_at` and `notify_target` show in the form; the rest are under "Show unu
 | `collector_url` | empty | a collector service whose `/runs` the nightly run reads to check its weekday run |
 | `api_peers` | empty | other add-ons' host names that may read the API and start a run, such as `a0d7b954-ssh` |
 
-The add-on reads the Supervisor with the `homeassistant` role: its reads are the `info` endpoints and the Core log, and it changes nothing in the Supervisor.
+The add-on reads the Supervisor with the `homeassistant` role: its reads are the `info` endpoints and the Core log, and it changes nothing in the Supervisor. The backup sweep removes backups through Home Assistant's own `backup/delete` websocket command.
 
 ## Endpoints
 
@@ -89,6 +90,7 @@ The add-on reads the Supervisor with the `homeassistant` role: its reads are the
 | `/api/controller.json` | the last 60 HVAC days with their inputs' counts, and every week |
 | `/api/actions.json` | the collector's connection, today's stream and action rows, its gaps and the latest score |
 | `/api/network.json` | the network checks' current items, dismissed keys, WAN readings, latency history and the field names read from the controller |
+| `/api/backup_sweep.json` | the backup sweep's dry run (`?days=N` optional): what it would remove, what it keeps and why, and its reason to remove nothing; removes nothing |
 | `POST /api/run` | runs everything now |
 
 ## Layout
@@ -100,6 +102,7 @@ The add-on reads the Supervisor with the `homeassistant` role: its reads are the
 | `loops/checks.py` | the check suite; each check returns findings, a failing check is itself a finding |
 | `loops/network.py` | the network checks: UniFi client, rules, new-item reporting |
 | `loops/overrides.py` | override detection and the corpus |
+| `loops/backups.py` | the backup sweep: its plan and the removals |
 | `loops/controller.py` | loop 7: HVAC energy per cooling degree-day |
 | `loops/collector.py` | loop 4: the manual-action record and its baseline score |
 | `loops/hass_ws.py` | Core's websocket API, standard library |

@@ -11,6 +11,9 @@ configuration:
   backup_max_age_days:
     name: Backup max age (days)
     description: A newest backup holding Home Assistant older than this is a finding. Default 7.
+  backup_sweep_days:
+    name: Backup sweep (days)
+    description: Turns the backup sweep on. Each night, backups the automatic schedule did not make that are older than this, only on this machine and not named keep-..., are removed one by one. Nothing is removed unless an automatic backup from the last two days reached a location off this machine.
   disk_warn_percent:
     name: Disk warning (%)
     description: Host disk use above this is a finding. Default 85.
