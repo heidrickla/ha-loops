@@ -432,6 +432,7 @@ def main(argv: list[str] | None = None) -> int:
         "options collector": "on" if checks.collector_url(loops.options) else "off (set collector_url)",
         "UniFi network": "on" if nw.status(loops.options) == "on" else "off (set unifi_username and unifi_password)",
         "HVAC per degree-day": "on" if loops.options.get("hvac_zones") else "off (set hvac_zones)",
+        "backup sweep": f"on, {loops.options['backup_sweep_days']} days" if loops.options.get("backup_sweep_days") else "off (set backup_sweep_days)",
     }
     LOG.info("optional checks: %s", "; ".join(f"{k} {v}" for k, v in on.items()))
     try:
