@@ -16,7 +16,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "loops"))
 import backups
 import checks
 import server as srv
-from test_loops import FakeSupervisor, options, supervisor  # noqa: F401  (the fixture)
+import test_loops
+from test_loops import FakeSupervisor, options
+
+# The fake Supervisor, shared with the main suite.
+supervisor = test_loops.supervisor
 
 NOW = dt.datetime(2026, 11, 8, 9, 30, tzinfo=dt.UTC)
 LOCAL = {"hassio.local": {"protected": False, "size": 2_000_000_000}}
@@ -44,8 +48,12 @@ def ids(rows):
     return [r["backup_id"] for r in rows]
 
 
+def info(store, agent_errors=None):
+    return {"backups": list(store), "agent_errors": agent_errors or {}}
+
+
 def test_the_plan_removes_only_old_local_non_automatic_backups_oldest_first():
-    p = backups.plan(STORE, 3, NOW)
+    p = backups.plan(info(STORE), 3, NOW)
     assert p["refused"] is None
     assert ids(p["remove"]) == ["old2", "old1"]
     reasons = {r["backup_id"]: r["reason"] for r in p["kept"]}
@@ -62,8 +70,41 @@ def test_the_plan_removes_only_old_local_non_automatic_backups_oldest_first():
 
 def test_an_automatic_settings_value_other_than_true_is_not_automatic():
     # Core reports null for a backup made outside it (the ha CLI) and false for a custom manual one.
-    store = [STORE[0], backup("f", "manual-custom", 5, automatic=False), backup("n", "cli", 5, automatic=None)]
-    assert ids(backups.plan(store, 3, NOW)["remove"]) == ["f", "n"]
+    store = [STORE[0], backup("f", "manual-custom", 5, automatic=False), backup("n", "cli", 6, automatic=None)]
+    assert ids(backups.plan(info(store), 3, NOW)["remove"]) == ["n", "f"]
+
+
+def test_a_keep_name_is_read_without_case_or_leading_space():
+    store = [STORE[0], backup("a", "Keep-x", 9), backup("b", " keep-y", 9)]
+    assert ids(backups.plan(info(store), 3, NOW)["remove"]) == []
+
+
+def test_ages_compare_across_offsets():
+    # 4 days old, written in Chicago time
+    when = (NOW - dt.timedelta(days=4)).astimezone(dt.timezone(dt.timedelta(hours=-6))).isoformat()
+    row = {**backup("o", "pre-x", 0), "date": when}
+    assert backups.plan(info([STORE[0], row]), 3, NOW)["remove"][0]["age_days"] == 4.0
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("date", "2026-11-01T00:00:00", "unreadable: date unreadable (date without an offset)"),
+        ("date", None, "unreadable: date unreadable"),
+        ("date", "yesterday", "unreadable: date unreadable"),
+        ("backup_id", None, "unreadable: no backup id"),
+        ("agents", None, "unreadable: agents unreadable"),
+        ("agents", {"hassio.local": 5}, "unreadable: agents unreadable"),
+    ],
+)
+def test_an_unreadable_backup_is_kept_and_the_rest_are_planned(field, value, reason):
+    odd = {**backup("odd", "pre-odd", 30), field: value}
+    p = backups.plan(info([STORE[0], odd, backup("old", "pre-x", 10)]), 3, NOW)
+    assert ids(p["remove"]) == ["old"]
+    assert next(r for r in p["kept"] if r["name"] == "pre-odd")["reason"].startswith(reason)
+    odd.pop(field)
+    p = backups.plan(info([STORE[0], odd]), 3, NOW)
+    assert p["remove"] == [] and p["kept"][1]["reason"].startswith("unreadable")
 
 
 @pytest.mark.parametrize(
@@ -72,31 +113,46 @@ def test_an_automatic_settings_value_other_than_true_is_not_automatic():
         [],  # none at all, as when Core stops marking them
         [backup("a", "Automatic backup", 2.5, OFFSITE, automatic=True)],  # too old
         [backup("a", "Automatic backup", 0.5, LOCAL, automatic=True)],  # never left the VM
+        [backup("a", "Automatic backup", -1, OFFSITE, automatic=True)],  # dated in the future
     ],
 )
 def test_without_a_recent_offsite_automatic_backup_nothing_is_removed(automatics):
-    p = backups.plan([*automatics, backup("old", "pre-x", 10)], 3, NOW)
+    p = backups.plan(info([*automatics, backup("old", "pre-x", 10)]), 3, NOW)
     assert p["refused"] == "no automatic backup from the last 2 days reached a location off the VM"
 
 
+def test_while_a_location_fails_to_answer_nothing_is_removed():
+    # A location that did not answer lists none of its copies, so a backup it holds would look local only.
+    p = backups.plan(info(STORE, {"cloud.cloud": "timeout"}), 3, NOW)
+    assert p["refused"] == "backup locations failed to answer: cloud.cloud"
+
+
 class FakeWs:
-    def __init__(self, store, refuse=()):
+    def __init__(self, store, refuse=(), delete_errors=(), agent_errors=None):
         self.store = list(store)
         self.refuse = set(refuse)
+        self.delete_errors = set(delete_errors)
+        self.agent_errors = agent_errors
         self.calls = []
 
     def call(self, kind, **kw):
         self.calls.append((kind, kw))
         if kind == "backup/info":
-            return {"backups": list(self.store), "agent_errors": {}}
+            return info(self.store, self.agent_errors)
         assert kind == "backup/delete" and set(kw) == {"backup_id"}
         if kw["backup_id"] in self.refuse:
             raise RuntimeError("backup/delete: not_found")
+        if kw["backup_id"] in self.delete_errors:
+            return {"agent_errors": {"hassio.local": "busy"}}
         self.store = [b for b in self.store if b["backup_id"] != kw["backup_id"]]
         return {"agent_errors": {}}
 
     def slugs(self):
         return [b["backup_id"] for b in self.store]
+
+
+def deletes(ws):
+    return [c[1]["backup_id"] for c in ws.calls if c[0] == "backup/delete"]
 
 
 def test_the_sweep_removes_each_backup_by_its_own_id_and_names_it():
@@ -108,16 +164,53 @@ def test_the_sweep_removes_each_backup_by_its_own_id_and_names_it():
     assert set(ws.slugs()) == {"auto1", "auto0", "fresh", "edge", "keep", "cloud"}
 
 
-def test_a_backup_still_listed_after_removal_is_a_warning():
-    ws = FakeWs(STORE, refuse={"old1"})
+def test_every_removal_not_proven_is_named_in_a_warning():
+    ws = FakeWs([*STORE, backup("busy", "pre-busy", 5)], refuse={"old1"}, delete_errors={"busy"})
     out = backups.sweep(ws, ws.slugs, 3, NOW)
     assert [f["severity"] for f in out] == ["info", "warn"]
-    assert out[1]["title"] == "Backup sweep could not remove 1"
-    assert out[1]["detail"] == "pre-core-2026.11.0 (old1): RuntimeError: backup/delete: not_found"
-    # a delete that answers success while the Supervisor still lists the backup is caught the same way
+    assert out[0]["title"].endswith(": addon_local_loops_0.13.2")
+    assert out[1]["title"] == "Backup sweep did not prove 2 removed: pre-busy, pre-core-2026.11.0"
+    assert out[1]["detail"] == "pre-busy (busy): location errors: hassio.local; pre-core-2026.11.0 (old1): RuntimeError: backup/delete: not_found"
+
+
+def test_a_delete_that_answers_success_while_the_backup_stays_listed_is_a_warning():
     ws = FakeWs(STORE)
-    out = backups.sweep(ws, lambda: ["old2"], 3, NOW)
+    out = backups.sweep(ws, lambda: ["old2", "old1"] if not deletes(ws) else ["old2"], 3, NOW)
+    assert [f["severity"] for f in out] == ["info", "warn"]
     assert out[1]["detail"] == "addon_local_loops_0.13.2 (old2): still listed"
+
+
+def test_a_backup_the_supervisor_does_not_list_is_not_deleted():
+    ws = FakeWs(STORE)
+    out = backups.sweep(ws, lambda: [s for s in ws.slugs() if s != "old1"], 3, NOW)
+    assert deletes(ws) == ["old2"]
+    assert out[1]["detail"] == "pre-core-2026.11.0 (old1): not in the Supervisor's list"
+
+
+def test_a_list_that_cannot_be_read_after_the_deletes_leaves_them_named_and_unconfirmed():
+    ws = FakeWs(STORE)
+
+    def slugs():
+        if deletes(ws):
+            raise TimeoutError("timed out")
+        return ws.slugs()
+
+    out = backups.sweep(ws, slugs, 3, NOW)
+    assert deletes(ws) == ["old2", "old1"]
+    assert [f["severity"] for f in out] == ["warn"]
+    assert out[0]["title"] == "Backup sweep did not prove 2 removed: addon_local_loops_0.13.2, pre-core-2026.11.0"
+    assert "removal unconfirmed: the Supervisor's list could not be read (TimeoutError: timed out)" in out[0]["detail"]
+
+
+def test_a_list_that_cannot_be_read_before_the_deletes_deletes_nothing():
+    ws = FakeWs(STORE)
+
+    def slugs():
+        raise KeyError("backups")
+
+    with pytest.raises(KeyError):
+        backups.sweep(ws, slugs, 3, NOW)
+    assert deletes(ws) == []
 
 
 def test_a_refused_sweep_removes_nothing_and_warns():
@@ -125,6 +218,9 @@ def test_a_refused_sweep_removes_nothing_and_warns():
     out = backups.sweep(ws, ws.slugs, 3, NOW)
     assert [c[0] for c in ws.calls] == ["backup/info"]
     assert out[0]["severity"] == "warn" and out[0]["title"].startswith("Backup sweep removed nothing: no automatic backup")
+    ws = FakeWs(STORE, agent_errors={"cloud.cloud": "timeout"})
+    out = backups.sweep(ws, ws.slugs, 3, NOW)
+    assert deletes(ws) == [] and out[0]["title"] == "Backup sweep removed nothing: backup locations failed to answer: cloud.cloud"
 
 
 def test_nothing_old_enough_is_silent():
@@ -151,7 +247,7 @@ def socket_over(ws):
     return Ctx
 
 
-def test_the_nightly_run_sweeps_only_when_the_option_is_set_and_summarises_it(supervisor, tmp_path):  # noqa: F811
+def test_the_nightly_run_sweeps_only_when_the_option_is_set_and_summarises_it(supervisor, tmp_path):
     ws = FakeWs(STORE)
     off = srv.Loops(options(), str(tmp_path / "off"), api=checks.Api("test-token", base=supervisor), now=lambda: NOW)
     off.socket = socket_over(ws)
@@ -160,6 +256,7 @@ def test_the_nightly_run_sweeps_only_when_the_option_is_set_and_summarises_it(su
 
     on = srv.Loops(options(backup_sweep_days=3), str(tmp_path / "on"), api=checks.Api("test-token", base=supervisor), now=lambda: NOW)
     on.socket = socket_over(ws)
+    on.backup_slugs = ws.slugs
     assert on.optional()["backup_sweep"] == "on"
     run = on.run_once()
     swept = [f for f in run["findings"] if f["check"] == "backup_sweep"]
@@ -169,7 +266,7 @@ def test_the_nightly_run_sweeps_only_when_the_option_is_set_and_summarises_it(su
     assert f"- {swept[0]['title']}" in message
 
 
-def test_a_sweep_that_cannot_reach_core_is_a_warning(supervisor, tmp_path):  # noqa: F811
+def test_a_sweep_that_cannot_reach_core_is_a_warning(supervisor, tmp_path):
     class Down:
         def __enter__(self):
             raise OSError("connection refused")
@@ -182,7 +279,7 @@ def test_a_sweep_that_cannot_reach_core_is_a_warning(supervisor, tmp_path):  # n
     assert loops.backup_sweep(NOW)[0]["title"] == "Backup sweep failed: OSError: connection refused"
 
 
-def test_the_dry_run_endpoint_lists_the_plan_and_removes_nothing(supervisor, tmp_path):  # noqa: F811
+def test_the_dry_run_endpoint_lists_the_plan_and_removes_nothing(supervisor, tmp_path):
     ws = FakeWs(STORE)
     loops = srv.Loops(options(), str(tmp_path), api=checks.Api("test-token", base=supervisor), now=lambda: NOW)
     loops.socket = socket_over(ws)
@@ -204,3 +301,12 @@ def test_the_dry_run_endpoint_lists_the_plan_and_removes_nothing(supervisor, tmp
         assert err.value.code == 502
     finally:
         http.shutdown()
+
+
+def test_a_supervisor_list_without_slugs_stops_the_sweep_before_any_delete(supervisor, tmp_path):
+    # The fake Supervisor's backups carry no slug: the list cannot be read, so nothing is deleted.
+    ws = FakeWs(STORE)
+    loops = srv.Loops(options(backup_sweep_days=3), str(tmp_path), api=checks.Api("test-token", base=supervisor), now=lambda: NOW)
+    loops.socket = socket_over(ws)
+    assert loops.backup_sweep(NOW)[0]["title"] == "Backup sweep failed: KeyError: 'slug'"
+    assert deletes(ws) == []

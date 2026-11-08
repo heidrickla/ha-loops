@@ -212,16 +212,20 @@ class Loops:
             return []
         try:
             with self.socket() as ws:
-                return backups.sweep(ws, lambda: [b.get("slug") for b in self.api.get("/backups/info").get("backups", [])], days, now)
+                return backups.sweep(ws, self.backup_slugs, days, now)
         except Exception as err:
             return [checks.finding("backup_sweep", "warn", f"Backup sweep failed: {type(err).__name__}: {err}")]
+
+    def backup_slugs(self) -> list[str]:
+        """The slugs the Supervisor lists; a reply without the list raises rather than reading as empty."""
+        return [b["slug"] for b in self.api.get("/backups/info")["backups"]]
 
     def backup_plan(self, days: int | None = None) -> dict:
         """The sweep's dry run: what it would remove now, removing nothing."""
         configured = int(self.options.get("backup_sweep_days") or 0)
         days = days or configured or backups.DEFAULT_DAYS
         with self.socket() as ws:
-            p = backups.plan(ws.call("backup/info")["backups"], days, self.now())
+            p = backups.plan(ws.call("backup/info"), days, self.now())
         return {"enabled": bool(configured), **p}
 
     def run_once(self) -> dict:

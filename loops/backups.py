@@ -1,7 +1,13 @@
 """The backup sweep. A backup Home Assistant's automatic schedule did not make (a hand-named
 pre-change backup, an update's backup) is a short-lived rollback point: nothing else ever removes
 it. Each night those older than `backup_sweep_days` are removed one at a time, each by its own id
-through Core's `backup/delete`, and the Supervisor's list is read again to confirm each is gone.
+through Core's `backup/delete`.
+
+Two properties hold on every path. The plan comes from a complete, readable list: while any backup
+location failed to answer, nothing is planned, and a row that cannot be read is kept. A removal is
+reported only on evidence: the backup was in the Supervisor's list before, its delete succeeded
+with no location error, and a later read of that list no longer holds it; every other outcome is
+named in a warning.
 
 Kept whatever their age: automatic backups (Home Assistant's retention owns them), backups with a
 copy off the VM, and names starting `keep-`. Nothing is removed unless an automatic backup from the
@@ -23,78 +29,118 @@ TITLE_NAMES = 5
 
 
 def _date(backup: dict) -> dt.datetime:
-    return dt.datetime.fromisoformat(str(backup["date"]).replace("Z", "+00:00"))
+    """The backup's time, which must carry its offset; anything else raises ValueError."""
+    when = dt.datetime.fromisoformat(str(backup["date"]).replace("Z", "+00:00"))
+    if when.tzinfo is None:
+        raise ValueError("date without an offset")
+    return when
 
 
-def _size(backup: dict) -> int:
-    return max((int(a.get("size") or 0) for a in (backup.get("agents") or {}).values()), default=0)
+def _agents(backup: dict) -> dict:
+    agents = backup.get("agents")
+    if not isinstance(agents, dict) or not all(isinstance(a, dict) for a in agents.values()):
+        raise ValueError("agents unreadable")
+    return agents
 
 
-def _row(backup: dict, now: dt.datetime, reason: str) -> dict:
+def _read(backup: dict, now: dt.datetime) -> dict:
+    """The fields the sweep decides on, or ValueError naming what is unreadable."""
+    if not isinstance(backup.get("backup_id"), str) or not backup["backup_id"]:
+        raise ValueError("no backup id")
+    try:
+        when = _date(backup)
+    except (KeyError, TypeError, ValueError) as err:
+        raise ValueError(f"date unreadable ({err})") from None
+    agents = _agents(backup)
     return {
-        "backup_id": backup.get("backup_id"),
-        "name": backup.get("name") or "",
-        "date": backup.get("date"),
-        "age_days": round((now - _date(backup)).total_seconds() / 86400, 2),
-        "size": _size(backup),
-        "agents": sorted(backup.get("agents") or {}),
-        "reason": reason,
+        "backup_id": backup["backup_id"],
+        "name": str(backup.get("name") or ""),
+        "date": backup["date"],
+        "age_days": round((now - when).total_seconds() / 86400, 2),
+        "size": max((int(a.get("size") or 0) for a in agents.values()), default=0),
+        "agents": sorted(agents),
+        "automatic": backup.get("with_automatic_settings") is True,
     }
 
 
-def _keep_reason(backup: dict, days: int, now: dt.datetime) -> str | None:
-    if backup.get("with_automatic_settings") is True:
+def _keep_reason(row: dict, days: int) -> str | None:
+    if row["automatic"]:
         return "automatic"
-    if set(backup.get("agents") or {}) != {LOCAL}:
+    if row["agents"] != [LOCAL]:
         return "a copy off the VM"
-    if (backup.get("name") or "").startswith(KEEP_PREFIX):
+    if row["name"].strip().lower().startswith(KEEP_PREFIX):
         return "keep- name"
-    if now - _date(backup) < dt.timedelta(days=days):
+    if row["age_days"] < days:
         return f"under {days} days old"
     return None
 
 
-def plan(backups: list[dict], days: int, now: dt.datetime) -> dict:
-    """What the sweep removes from Core's `backup/info` list, what it keeps and why, and the reason
+def plan(info: dict, days: int, now: dt.datetime) -> dict:
+    """What the sweep removes from Core's `backup/info` reply, what it keeps and why, and the reason
     it removes nothing when there is one. Pure: reads nothing, removes nothing."""
     remove, kept = [], []
-    for backup in sorted(backups, key=_date):
-        reason = _keep_reason(backup, days, now)
-        (kept if reason else remove).append(_row(backup, now, reason or f"over {days} days old"))
-    fresh = [b for b in backups if b.get("with_automatic_settings") is True and now - _date(b) <= dt.timedelta(days=FRESH_AUTOMATIC_DAYS) and set(b.get("agents") or {}) - {LOCAL}]
-    refused = None if fresh else f"no automatic backup from the last {FRESH_AUTOMATIC_DAYS} days reached a location off the VM"
+    for backup in info["backups"]:
+        try:
+            row = _read(backup, now)
+        except ValueError as err:
+            kept.append({"backup_id": backup.get("backup_id"), "name": backup.get("name"), "date": backup.get("date"), "reason": f"unreadable: {err}"})
+            continue
+        reason = _keep_reason(row, days)
+        row["reason"] = reason or f"over {days} days old"
+        (kept if reason else remove).append(row)
+    remove.sort(key=lambda r: -r["age_days"])
+    fresh = [r for r in kept if r["reason"] == "automatic" and 0 <= r["age_days"] <= FRESH_AUTOMATIC_DAYS and set(r["agents"]) - {LOCAL}]
+    if info.get("agent_errors"):
+        refused = "backup locations failed to answer: " + ", ".join(sorted(info["agent_errors"]))
+    elif not fresh:
+        refused = f"no automatic backup from the last {FRESH_AUTOMATIC_DAYS} days reached a location off the VM"
+    else:
+        refused = None
     return {"days": days, "remove": remove, "kept": kept, "refused": refused}
 
 
-def _gb(size: int) -> str:
-    return f"{size / 1e9:.1f} GB"
+def _names(rows: list[dict]) -> str:
+    names = [r["name"] or r["backup_id"] for r in rows]
+    return ", ".join(names[:TITLE_NAMES]) + (f" and {len(names) - TITLE_NAMES} more" if len(names) > TITLE_NAMES else "")
+
+
+def _delete(ws, backup_id: str) -> str | None:
+    """None when Core removed it with no location error, else what went wrong."""
+    try:
+        answer = ws.call("backup/delete", backup_id=backup_id)
+    except Exception as err:
+        return f"{type(err).__name__}: {err}"
+    errors = (answer or {}).get("agent_errors") if isinstance(answer, dict) else None
+    return f"location errors: {', '.join(sorted(errors))}" if errors else None
 
 
 def sweep(ws, list_slugs, days: int, now: dt.datetime) -> list[dict]:
-    """Remove what `plan` selects, one `backup/delete` per id, then confirm against the Supervisor's
-    list (`list_slugs`, the slugs `ha backups list` shows). Returns findings: the removals by name,
-    and a warning for any backup still listed or any call refused."""
-    p = plan(ws.call("backup/info")["backups"], days, now)
+    """Remove what `plan` selects, one `backup/delete` per id. `list_slugs` reads the slugs the
+    Supervisor lists (what `ha backups list` shows) and raises when it cannot. Returns findings: the
+    removals by name, and a warning naming every backup whose removal is not proven."""
+    p = plan(ws.call("backup/info"), days, now)
     if not p["remove"]:
         return []
     if p["refused"]:
         return [finding("backup_sweep", "warn", f"Backup sweep removed nothing: {p['refused']}", value=p)]
-    errors = {}
+    before = set(list_slugs())
     for row in p["remove"]:
-        try:
-            ws.call("backup/delete", backup_id=row["backup_id"])
-        except Exception as err:
-            errors[row["backup_id"]] = f"{type(err).__name__}: {err}"
-    still = set(list_slugs())
-    gone = [r for r in p["remove"] if r["backup_id"] not in still]
-    left = [r for r in p["remove"] if r["backup_id"] in still]
+        row["outcome"] = "not in the Supervisor's list" if row["backup_id"] not in before else _delete(ws, row["backup_id"])
+    try:
+        after = set(list_slugs())
+    except Exception as err:
+        after = None
+        unconfirmed = f"removal unconfirmed: the Supervisor's list could not be read ({type(err).__name__}: {err})"
+    for row in p["remove"]:
+        if row["outcome"] is None:
+            row["outcome"] = unconfirmed if after is None else ("still listed" if row["backup_id"] in after else "removed")
+    gone = [r for r in p["remove"] if r["outcome"] == "removed"]
+    left = [r for r in p["remove"] if r["outcome"] != "removed"]
     out = []
     if gone:
-        names = [r["name"] or r["backup_id"] for r in gone]
-        shown = ", ".join(names[:TITLE_NAMES]) + (f" and {len(names) - TITLE_NAMES} more" if len(names) > TITLE_NAMES else "")
-        size = _gb(sum(r["size"] for r in gone))
-        out.append(finding("backup_sweep", "info", f"Backup sweep removed {len(gone)} over {days} days old ({size}): {shown}", value=gone))
+        size = f"{sum(r['size'] for r in gone) / 1e9:.1f} GB"
+        out.append(finding("backup_sweep", "info", f"Backup sweep removed {len(gone)} over {days} days old ({size}): {_names(gone)}", value=gone))
     if left:
-        detail = "; ".join(f"{r['name']} ({r['backup_id']}): {errors.get(r['backup_id'], 'still listed')}" for r in left)
-        out.append(finding("backup_sweep", "warn", f"Backup sweep could not remove {len(left)}", detail, left))
+        detail = "; ".join(f"{r['name']} ({r['backup_id']}): {r['outcome']}" for r in left)
+        out.append(finding("backup_sweep", "warn", f"Backup sweep did not prove {len(left)} removed: {_names(left)}", detail, left))
     return out
