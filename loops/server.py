@@ -2,7 +2,8 @@
 
     python3 server.py --options /data/options.json --data /data --port 8095
 
-Once a day at `run_at` (local time) the check suite runs against the Supervisor and
+Once a day at `run_at` (local time) the check suite runs (a run more than ten minutes after its slot is skipped and
+recorded, and a run is never started while another is running) against the Supervisor and
 core APIs with the add-on's own token, the last day of the logbook is mined for
 overrides, the HVAC energy per degree-day is brought up to date (loop 7), the
 manual-action record is scored (loop 4), the UniFi network is checked, findings and the corpus are written under
@@ -42,8 +43,16 @@ import overrides as ov
 import page
 from zoneinfo import ZoneInfo
 
-VERSION = "0.14.0"
+VERSION = "0.15.0"
 LOG = logging.getLogger("loops")
+# A run more than this after its slot is skipped, not replayed: a restart or a paused VM must not
+# run the nightly checks in the middle of the day.
+SLOT_GRACE = dt.timedelta(minutes=10)
+# The scheduler looks at the clock this often, far inside SLOT_GRACE, so no slot waits on a long sleep.
+TICK_SECONDS = 30
+# How many slot outcomes the ledger keeps, and how many missed nights and unfinished runs the page lists.
+SLOTS_KEPT = 60
+MISSED_KEPT = 30
 # The Supervisor (the ingress gateway) and Core on the Supervisor network.
 FIXED_PEERS = ("172.30.32.1", "172.30.32.2")
 
@@ -102,7 +111,13 @@ class Store:
     def save_run(self, run: dict) -> None:
         self._write(os.path.join("findings", f"{run['ran_at'][:10]}.json"), run)
         self._write("latest.json", run)
+        self.add_history(run)
+
+    def add_history(self, run: dict) -> None:
+        """The run's history row, once: a recovery repeating the write finds the row there."""
         history = self.history()
+        if history and history[-1]["ran_at"] == run["ran_at"]:
+            return
         history.append({"ran_at": run["ran_at"], "counts": run["counts"], "overrides": run["overrides"], "seconds": run["seconds"]})
         self._write("history.json", history[-365:])
 
@@ -119,6 +134,7 @@ class Loops:
         self.data_dir = data_dir
         self._tz: ZoneInfo | None = None
         self._collector: col.Collector | None = None
+        self._first_tried = False
         self.socket = lambda: hass_ws.CoreSocket(os.environ.get("SUPERVISOR_TOKEN", ""))
 
     def tz(self) -> ZoneInfo:
@@ -228,47 +244,126 @@ class Loops:
             p = backups.plan(ws.call("backup/info"), days, self.now())
         return {"enabled": bool(configured), **p}
 
-    def run_once(self) -> dict:
-        with self.lock:
-            started = time.monotonic()
-            now = self.now()
-            state = self.store.state()
-            findings, new_state = checks.run_all(self.api, self.options, state, now)
-            found: list[dict] = []
-            fires = {}
-            try:
-                rows = ov.fetch_logbook(self.api, now - dt.timedelta(days=1), now)
-                found = ov.find_overrides(rows, int(self.options.get("override_window_s") or 300))
-                fires = ov.automation_fires(rows)
-                self.corpus.append(found)
-                self.corpus.add_fires(now.date().isoformat(), fires)
-            except Exception as err:
-                findings.append(checks.finding("overrides", "warn", f"logbook read failed: {type(err).__name__}: {err}"))
-            findings += self.loop7(now)
-            findings += self.loop4(now)
-            out, net = self.network(state.get("network"))
-            findings += out
-            if net is not None:
-                new_state["network"] = net
-            findings += self.backup_sweep(now)
-            optional = {**new_state.pop("optional", {}), **self.optional()}
-            counts = {s: sum(1 for f in findings if f["severity"] == s) for s in ("action", "warn", "info")}
-            run = {
-                "ran_at": now.isoformat(timespec="seconds"),
-                "findings": findings,
-                "counts": counts,
-                "overrides": len(found),
-                "runs_undone": ov.runs_undone(found),
-                "automations_fired": sum(fires.values()) if fires else 0,
-                "seconds": round(time.monotonic() - started, 1),
-                "optional": optional,
-            }
-            new_state["last_run"] = run["ran_at"]
-            self.store.save_state(new_state)
-            self.store.save_run(run)
-            self.notify(run)
-            LOG.info("run: %s findings %s, %d overrides, %.1fs", counts, "", len(found), run["seconds"])
-            return run
+    @contextlib.contextmanager
+    def exclusive(self):
+        """The one owner of "a run is running": a second claimant is dropped, never queued. The holder leaves
+        state describing its run: a failure is recorded before the lock is released, and a mark left by a
+        process that died is settled by the next holder, since a live run would still hold the lock."""
+        if not self.lock.acquire(blocking=False):
+            LOG.info("start dropped: a run is already running")
+            yield False
+            return
+        try:
+            self.recover_running("interrupted", "did not finish; it is marked failed and not resumed")
+            yield True
+        except Exception as err:
+            self.recover_running("failed", f"raised {type(err).__name__}; it is marked failed and not resumed")
+            raise
+        finally:
+            self.lock.release()
+
+    def ledgered(self, state: dict, now: dt.datetime) -> dict:
+        """The state with its slot ledger, as `now` can trust it. An entry carries the clock reading it was
+        written under (`written`); one written after `now` came from a clock that was ahead, so it stands for
+        no slot and is dropped. A state from before the ledger (0.14) has every slot up to its `last_run`
+        settled as ran, recorded nowhere, so an upgrade neither repeats a run nor reports a skip."""
+        slots = state.get("slots")
+        if slots is None:
+            slots = {}
+            if state.get("last_run"):
+                last = dt.datetime.fromisoformat(state["last_run"])
+                slots[self.latest_slot(last).date().isoformat()] = {"outcome": "ran", "at": state["last_run"], "written": state["last_run"]}
+        kept = {i: e for i, e in slots.items() if dt.datetime.fromisoformat(e.get("written") or e["at"]) <= now}
+        return {**state, "slots": kept}
+
+    def settle(self, state: dict, slot_id: str, outcome: str, at: str) -> None:
+        """Write a slot's outcome, once: ran, late, failed or interrupted, and never changed while it stands.
+        The caller saves the state."""
+        slots = state["slots"]
+        if slot_id not in slots:
+            slots[slot_id] = {"outcome": outcome, "at": at, "written": self.now().isoformat(timespec="seconds")}
+            for old in sorted(slots)[:-SLOTS_KEPT]:
+                del slots[old]
+
+    def note(self, state: dict, kind: str, at: str, detail: str, **extra) -> None:
+        """A line for the page: a night that did not run, a run that did not finish, a summary that was not sent."""
+        entry = {"kind": kind, "at": at, "recorded": self.now().isoformat(timespec="seconds"), "detail": detail, **extra}
+        state["missed"] = [*state.get("missed", []), entry][-MISSED_KEPT:]
+
+    def recover_running(self, kind: str, why: str) -> None:
+        """A run marked running that is not running ended without its state write. If its record was saved
+        only the commit was lost, and it is finished; else the run failed, and a failed nightly is not resumed."""
+        state = self.ledgered(self.store.state(), self.now())
+        run = state.pop("running", None)
+        if run is None:
+            return
+        saved = self.store.latest()
+        if saved and saved.get("ran_at") == run["started"]:
+            LOG.info("the run that started %s was saved; its state write is finished", run["started"])
+            self.store.add_history(saved)
+            state["last_run"] = run["started"]
+            if run.get("slot"):
+                self.settle(state, run["slot"], "ran", run["started"])
+            if (self.options.get("notify_target") or "").strip():
+                self.note(state, "summary_lost", run["started"], f"the run that started {run['started']} was saved, but its summary was not sent")
+        else:
+            detail = f"the run that started {run['started']} {why}"
+            LOG.warning(detail)
+            if run.get("slot"):
+                self.settle(state, run["slot"], kind, run["started"])
+            self.note(state, kind, run["started"], detail)
+        self.store.save_state(state)
+
+    def run_once(self) -> dict | None:
+        """A manual run now, or None when a run is already running. It is not a nightly and settles no slot."""
+        with self.exclusive() as held:
+            return self._run() if held else None
+
+    def _run(self, slot_id: str | None = None) -> dict:
+        started = time.monotonic()
+        now = self.now()
+        state = self.ledgered(self.store.state(), now)
+        # The mark stays until the run is saved, so a start that finds it knows the run never finished.
+        self.store.save_state({**state, "running": {"started": now.isoformat(timespec="seconds"), "slot": slot_id}})
+        findings, new_state = checks.run_all(self.api, self.options, state, now)
+        found: list[dict] = []
+        fires = {}
+        try:
+            rows = ov.fetch_logbook(self.api, now - dt.timedelta(days=1), now)
+            found = ov.find_overrides(rows, int(self.options.get("override_window_s") or 300))
+            fires = ov.automation_fires(rows)
+            self.corpus.append(found)
+            self.corpus.add_fires(now.date().isoformat(), fires)
+        except Exception as err:
+            findings.append(checks.finding("overrides", "warn", f"logbook read failed: {type(err).__name__}: {err}"))
+        findings += self.loop7(now)
+        findings += self.loop4(now)
+        out, net = self.network(state.get("network"))
+        findings += out
+        if net is not None:
+            new_state["network"] = net
+        findings += self.backup_sweep(now)
+        optional = {**new_state.pop("optional", {}), **self.optional()}
+        counts = {s: sum(1 for f in findings if f["severity"] == s) for s in ("action", "warn", "info")}
+        run = {
+            "ran_at": now.isoformat(timespec="seconds"),
+            "findings": findings,
+            "counts": counts,
+            "overrides": len(found),
+            "runs_undone": ov.runs_undone(found),
+            "automations_fired": sum(fires.values()) if fires else 0,
+            "seconds": round(time.monotonic() - started, 1),
+            "optional": optional,
+        }
+        new_state["last_run"] = run["ran_at"]
+        if slot_id:
+            self.settle(new_state, slot_id, "ran", run["ran_at"])
+        # The record first; the state write settles the slot and clears the mark, so it is the one commit point.
+        self.store.save_run(run)
+        self.store.save_state(new_state)
+        self.send_summary(run)
+        LOG.info("run: %s findings %s, %d overrides, %.1fs", counts, "", len(found), run["seconds"])
+        return run
 
     def optional(self) -> dict[str, str]:
         """The checks that need a service of their own: on once its option is set, silent when off."""
@@ -278,10 +373,22 @@ class Loops:
             "backup_sweep": "on" if self.options.get("backup_sweep_days") else "off",
         }
 
-    def notify(self, run: dict) -> None:
+    def send_summary(self, run: dict) -> None:
+        """Send the phone summary; one that was not sent is a line on the page, not only in the log."""
+        try:
+            lost = self.notify(run)
+        except Exception as err:
+            lost = type(err).__name__
+        if lost:
+            state = self.store.state()
+            self.note(state, "summary_lost", run["ran_at"], f"the summary of the run that started {run['ran_at']} was not sent: {lost}")
+            self.store.save_state(state)
+
+    def notify(self, run: dict) -> str | None:
+        """The summary to the notify target; the reason it was not sent, or None."""
         target = (self.options.get("notify_target") or "").strip()
         if not target:
-            return
+            return None
         c = run["counts"]
         top = sorted(run["findings"], key=lambda f: {"action": 0, "warn": 1, "info": 2}.get(f["severity"], 3))
         lines = [f"{c['action']} action, {c['warn']} warn, {c['info']} info; {run['overrides']} overrides yesterday"]
@@ -291,28 +398,106 @@ class Loops:
         code = self.api.post_core(f"/services/notify/{target}", {"title": "Loops: nightly checks", "message": "\n".join(lines)})
         if code >= 300:
             LOG.warning("notify %s answered %s", target, code)
+            return f"{target} answered HTTP {code}"
+        return None
 
-    def seconds_until_next_run(self, local_now: dt.datetime) -> float:
+    def slot_at(self, day: dt.date) -> dt.datetime:
+        """The instant `run_at` falls on `day`, on the container's clock; the zone's own rules place it."""
         hh, mm = (self.options.get("run_at") or "03:30").split(":")
-        target = local_now.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
-        if target <= local_now:
-            target += dt.timedelta(days=1)
-        return (target - local_now).total_seconds()
+        return dt.datetime.combine(day, dt.time(int(hh), int(mm))).astimezone()
+
+    def latest_slot(self, now: dt.datetime) -> dt.datetime:
+        day = now.astimezone().date()
+        slot = self.slot_at(day)
+        return slot if slot <= now else self.slot_at(day - dt.timedelta(days=1))
+
+    def next_slot(self, now: dt.datetime) -> dt.datetime:
+        day = now.astimezone().date()
+        slot = self.slot_at(day)
+        return slot if slot > now else self.slot_at(day + dt.timedelta(days=1))
+
+    def unsettled(self, now: dt.datetime, state: dict) -> list[tuple[dt.date, dt.date]]:
+        """The runs of consecutive slots, up to the latest, that have no outcome, oldest first. They lie between
+        the ledger's entries and after its newest, so a pause of any length is counted, not only the part the
+        ledger can hold; with no entry only the latest slot is judged. An entry ahead of the latest slot
+        matches no slot yet. A slot's id is its local date."""
+        latest = self.latest_slot(now).date()
+        held = sorted(d for d in map(dt.date.fromisoformat, state["slots"]) if d <= latest)
+        if not held:
+            return [(latest, latest)]
+        one = dt.timedelta(days=1)
+        return [(a + one, b - one) for a, b in zip(held, [*held[1:], latest + one], strict=True) if b - a > one]
+
+    def skip(self, state: dict, first: dt.date, last: dt.date, now: dt.datetime) -> None:
+        """Record consecutive skipped slots: each in the ledger (the newest SLOTS_KEPT can be held), the run
+        of them as one line, so a long pause is one line and pushes no other record out."""
+        count = (last - first).days + 1
+        first_slot, last_slot = self.slot_at(first), self.slot_at(last)
+        for n in range(min(count, SLOTS_KEPT)):
+            day = last - dt.timedelta(days=n)
+            self.settle(state, day.isoformat(), "late", self.slot_at(day).isoformat(timespec="seconds"))
+        over = f"over the {SLOT_GRACE.seconds // 60} minute limit; next run {self.next_slot(now):%Y-%m-%d %H:%M}"
+        if count == 1:
+            detail = f"the {first_slot:%Y-%m-%d %H:%M} run was skipped: this check came {int((now - first_slot).total_seconds() // 60)} minutes after it, {over}"
+        else:
+            detail = f"{count} nightly runs were skipped, {first_slot:%Y-%m-%d} to {last_slot:%Y-%m-%d}: this check came after each one's time, {over}"
+        LOG.warning(detail)
+        self.note(state, "late", first_slot.isoformat(timespec="seconds"), detail, to=last_slot.isoformat(timespec="seconds"), count=count)
+
+    def tick(self) -> None:
+        """Judge every slot that has come, once; the scheduler calls it every TICK_SECONDS. The latest runs within
+        SLOT_GRACE of its time, and every other slot without an outcome is recorded as skipped, so each slot ends
+        once whatever the clock or the process did. A busy lock leaves all of it for a later tick."""
+        now = self.now()
+        raw = self.store.state()
+        state = self.ledgered(raw, now)
+        if not (self.first_run_due(state) or self.unsettled(now, state) or state["slots"] != raw.get("slots")):
+            return
+        with self.exclusive() as held:
+            if not held:
+                return
+            raw = self.store.state()
+            state = self.ledgered(raw, now)
+            first = self.first_run_due(state)
+            ranges = self.unsettled(now, state)
+            slot = self.latest_slot(now)
+            latest = slot.date()
+            run_latest = first or (bool(ranges) and ranges[-1][1] == latest and now - slot <= SLOT_GRACE)
+            if run_latest and ranges and ranges[-1][1] == latest:
+                begin, _ = ranges.pop()
+                if begin < latest:
+                    ranges.append((begin, latest - dt.timedelta(days=1)))
+            for begin, end in ranges:
+                self.skip(state, begin, end, now)
+            if ranges or state["slots"] != raw.get("slots"):
+                self.store.save_state(state)
+            if run_latest:
+                self._first_tried = self._first_tried or first
+                self._run(latest.isoformat())
+
+    def first_run_due(self, state: dict) -> bool:
+        """No run ever completed, and none was attempted since this process started."""
+        return not state.get("last_run") and not self._first_tried
+
+    def schedule(self) -> dict:
+        """When the nightly run is due and what did not run: skipped nights and runs that did not finish."""
+        state = self.store.state()
+        return {
+            "run_at": self.options.get("run_at") or "03:30",
+            "next": self.next_slot(self.now()).isoformat(timespec="seconds"),
+            "running": self.lock.locked(),
+            "last_run": state.get("last_run"),
+            "missed": state.get("missed", []),
+        }
 
     def scheduler(self, stop: threading.Event) -> None:
-        state = self.store.state()
-        today = dt.datetime.now().date().isoformat()
-        if not (state.get("last_run") or "").startswith(today):
-            with contextlib.suppress(Exception):
-                self.run_once()
         while not stop.is_set():
-            wait = self.seconds_until_next_run(dt.datetime.now())
-            if stop.wait(wait):
-                break
             try:
-                self.run_once()
+                self.tick()
             except Exception:
-                LOG.exception("nightly run failed")
+                LOG.exception("scheduled run failed")
+            if stop.wait(TICK_SECONDS):
+                break
 
 
 def make_handler(loops: Loops, fixed_peers: tuple[str, ...] = FIXED_PEERS):
@@ -381,6 +566,8 @@ def make_handler(loops: Loops, fixed_peers: tuple[str, ...] = FIXED_PEERS):
                     self._send(502, json.dumps({"error": type(err).__name__}).encode(), "application/json")
                     return
                 self._send(200, json.dumps(doc).encode(), "application/json")
+            elif path == "/api/schedule.json":
+                self._send(200, json.dumps(loops.schedule()).encode(), "application/json")
             elif path == "/api/history.json":
                 self._send(200, json.dumps(loops.store.history()).encode(), "application/json")
             elif path in ("/", "/index.html"):
@@ -394,6 +581,9 @@ def make_handler(loops: Loops, fixed_peers: tuple[str, ...] = FIXED_PEERS):
                 return
             if path == "/api/run":
                 run = loops.run_once()
+                if run is None:
+                    self._send(409, json.dumps({"error": "a run is already running"}).encode(), "application/json")
+                    return
                 self._send(200, json.dumps({"ran_at": run["ran_at"], "counts": run["counts"], "overrides": run["overrides"]}).encode(), "application/json")
             else:
                 self._send(404, b"not found\n", "text/plain; charset=utf-8")

@@ -24,7 +24,7 @@ The add-on runs on amd64 and aarch64.
 
 ## Setup
 
-1. Turn on Show in sidebar and open Loops. The first run happens at start; later runs at `run_at`, 03:30 local time by default.
+1. Turn on Show in sidebar and open Loops. The first run happens at start; later runs at `run_at`, 03:30 local time by default. A start or wake more than 10 minutes after the slot skips that night instead of running it late, and the page says so.
 2. Optional: set `notify_target` to a notify service, such as `mobile_app_<device>`, for a nightly summary on your phone.
 3. Optional: turn on a check that needs a service of its own by setting its option (below). Each is off and silent until then.
 
@@ -85,13 +85,14 @@ The add-on reads the Supervisor with the `homeassistant` role: its reads are the
 | `/healthz` | `ok`, for the container's health check |
 | `/api/latest.json` | the latest run's findings and `optional`, which of the optional checks are on; the page shows it and the log lists it at start |
 | `/api/history.json` | the run history |
+| `/api/schedule.json` | `run_at`, the next slot, whether a run is running, the last run, and the skipped nights and unfinished runs (the last 30) |
 | `/api/overrides.json` | the override ranking: per automation, `runs_undone` (one per automation run a person undid, whatever entities it changed), `overrides` (manual changes), `fired` and `rate` (runs undone over fired) over 30 days |
 | `/api/snapshot.json` | unavailable or unknown entities and ERROR/WARNING log signatures, read live, with `stop_signatures`: the occurrences logged in the last 15 s before Core exited; 502 when a read fails |
 | `/api/controller.json` | the last 60 HVAC days with their inputs' counts, and every week |
 | `/api/actions.json` | the collector's connection, today's stream and action rows, its gaps and the latest score |
 | `/api/network.json` | the network checks' current items, dismissed keys, WAN readings, latency history and the field names read from the controller |
 | `/api/backup_sweep.json` | the backup sweep's dry run (`?days=N` optional): what it would remove, what it keeps and why, and its reason to remove nothing; removes nothing |
-| `POST /api/run` | runs everything now |
+| `POST /api/run` | runs everything now; 409 while a run is running |
 
 ## Layout
 

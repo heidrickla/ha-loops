@@ -181,6 +181,7 @@ footer { color: var(--muted); font-size: 12px; display: flex; gap: 18px; flex-wr
     <h2 id="find-title">Findings</h2>
     <div class="sub" id="find-sub">The latest nightly run.</div>
     <div class="sub" id="find-optional"></div>
+    <div class="sub" id="find-missed"></div>
     <div class="findings" id="findings"></div>
   </section>
 
@@ -248,7 +249,7 @@ footer { color: var(--muted); font-size: 12px; display: flex; gap: 18px; flex-wr
   </section>
 
   <footer>
-    <span>JSON: api/latest.json, api/history.json, api/overrides.json, api/controller.json, api/actions.json</span>
+    <span>JSON: api/latest.json, api/history.json, api/overrides.json, api/controller.json, api/actions.json, api/schedule.json</span>
   </footer>
 </main>
 <script>
@@ -256,7 +257,7 @@ footer { color: var(--muted); font-size: 12px; display: flex; gap: 18px; flex-wr
 const NS = "http://www.w3.org/2000/svg";
 const SEVERITIES = [["action", "--bad", "Action"], ["warn", "--warn", "Warn"], ["info", "--quiet", "Info"]];
 const ZONE_COLORS = ["--s1", "--s2", "--s3"];
-const state = { latest: null, history: [], ranking: [], controller: { days: [], weeks: [] }, actions: null };
+const state = { latest: null, history: [], ranking: [], controller: { days: [], weeks: [] }, actions: null, schedule: null };
 const $ = (id) => document.getElementById(id);
 
 function store(key, value) { try { localStorage.setItem("loops-" + key, value); } catch (e) { /* storage blocked */ } }
@@ -425,6 +426,9 @@ function renderFindings() {
   // a rebuild keeps the rows that were open open
   const open = new Set([...box.querySelectorAll("details[open]")].map((d) => d.dataset.key));
   clear(box);
+  // nights that did not run and runs that did not finish, newest first
+  const missed = ((state.schedule || {}).missed || []).slice(-3).reverse();
+  $("find-missed").textContent = missed.map((m) => dtf.full.format(new Date(m.at)) + ": " + m.detail).join(". ");
   const L = state.latest;
   if (!L) { box.appendChild(html("div", "No run yet.", "empty")); return; }
   $("find-sub").textContent = "The run of " + dtf.full.format(new Date(L.ran_at)) + ".";
@@ -742,14 +746,15 @@ function renderAll() {
   renderRuns();
 }
 async function load() {
-  const feeds = ["latest", "history", "overrides", "controller", "actions"];
-  const parts = await Promise.allSettled(["api/latest.json", "api/history.json", "api/overrides.json", "api/controller.json", "api/actions.json"].map(getJSON));
-  const [latest, history, ranking, controller, actions] = parts.map((p) => (p.status === "fulfilled" ? p.value : undefined));
+  const feeds = ["latest", "history", "overrides", "controller", "actions", "schedule"];
+  const parts = await Promise.allSettled(["api/latest.json", "api/history.json", "api/overrides.json", "api/controller.json", "api/actions.json", "api/schedule.json"].map(getJSON));
+  const [latest, history, ranking, controller, actions, schedule] = parts.map((p) => (p.status === "fulfilled" ? p.value : undefined));
   if (latest !== undefined) state.latest = latest;
   if (history) state.history = history;
   if (ranking) state.ranking = ranking;
   if (controller) state.controller = controller;
   if (actions) state.actions = actions;
+  if (schedule) state.schedule = schedule;
   renderAll();
   const failed = feeds.filter((_, i) => parts[i].status === "rejected");
   $("f-updated").dataset.state = failed.length ? "warn" : "ok";
