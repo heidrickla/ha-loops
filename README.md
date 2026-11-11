@@ -24,7 +24,7 @@ The add-on runs on amd64 and aarch64.
 
 ## Setup
 
-1. Turn on Show in sidebar and open Loops. The first run happens at start; later runs at `run_at`, 03:30 local time by default. A start or wake more than 10 minutes after the slot skips that night instead of running it late, and the page says so.
+1. Turn on Show in sidebar and open Loops. The first run happens at start; later runs at `run_at`, 03:30 by default, a wall time in Home Assistant's time zone (Settings, System, General). A start or wake more than 10 minutes after the slot skips that night instead of running it late, and the page says so.
 2. Optional: set `notify_target` to a notify service, such as `mobile_app_<device>`, for a nightly summary on your phone.
 3. Optional: turn on a check that needs a service of its own by setting its option (below). Each is off and silent until then.
 
@@ -46,7 +46,7 @@ Only `run_at` and `notify_target` show in the form; the rest are under "Show unu
 
 | Option | Default | Meaning |
 |---|---|---|
-| `run_at` | `03:30` | local time of the nightly run |
+| `run_at` | `03:30` | time of the nightly run in Home Assistant's time zone |
 | `notify_target` | empty | notify service for the summary; empty sends nothing |
 | `override_window_s` | 300 | a manual change this soon after an automation's counts as an override |
 | `backup_max_age_days` | 7 | a newest backup holding Home Assistant older than this is a finding |
@@ -75,6 +75,15 @@ Only `run_at` and `notify_target` show in the form; the rest are under "Show unu
 
 The add-on reads the Supervisor with the `homeassistant` role: its reads are the `info` endpoints and the Core log, and it changes nothing in the Supervisor. The backup sweep removes backups through Home Assistant's own `backup/delete` websocket command.
 
+## Upgrading to 0.15.0
+
+Versions before 0.15.0 read `run_at` in the add-on process's own zone, which is UTC whatever Home Assistant's zone is, since the process does not get the container's `TZ`. From 0.15.0 `run_at` is a wall time in Home Assistant's time zone. To keep the nightly run at the time it has had:
+
+1. Set `run_at` to that time in Home Assistant's zone, and save without restarting the add-on: the old version would read the new value in UTC. 03:30 UTC is 21:30 in America/Chicago while standard time is in force.
+2. Update. The new version starts with the new `run_at`.
+
+The order matters because the first start of 0.15.0 judges the nights at the `run_at` it reads, and a night that has an outcome keeps it. With the state the old version left, that start counts the night of its last run as ran, runs nothing in the middle of the day, and runs the coming night once at the new time; a night whose time passed more than 10 minutes before the start without a run is recorded as skipped.
+
 ## Endpoints
 
 `/healthz` answers anyone; every other path answers the Supervisor (ingress), Core and `api_peers` only, others get 403.
@@ -85,7 +94,7 @@ The add-on reads the Supervisor with the `homeassistant` role: its reads are the
 | `/healthz` | `ok`, for the container's health check |
 | `/api/latest.json` | the latest run's findings and `optional`, which of the optional checks are on; the page shows it and the log lists it at start |
 | `/api/history.json` | the run history |
-| `/api/schedule.json` | `run_at`, the next slot, whether a run is running, the last run, and the skipped nights and unfinished runs (the last 30) |
+| `/api/schedule.json` | `run_at`, the next slot (null until Core has answered with Home Assistant's time zone), whether a run is running, the last run, and the skipped nights and unfinished runs (the last 30) |
 | `/api/overrides.json` | the override ranking: per automation, `runs_undone` (one per automation run a person undid, whatever entities it changed), `overrides` (manual changes), `fired` and `rate` (runs undone over fired) over 30 days |
 | `/api/snapshot.json` | unavailable or unknown entities and ERROR/WARNING log signatures, read live, with `stop_signatures`: the occurrences logged in the last 15 s before Core exited; 502 when a read fails |
 | `/api/controller.json` | the last 60 HVAC days with their inputs' counts, and every week |

@@ -1,7 +1,7 @@
 configuration:
   run_at:
     name: Run at
-    description: Local time of the nightly run, HH:MM.
+    description: Time of the nightly run in Home Assistant's time zone, HH:MM.
   notify_target:
     name: Notify target
     description: The notify service for the nightly summary, such as mobile_app_<device>. Empty sends nothing; the findings are on the Loops page either way.

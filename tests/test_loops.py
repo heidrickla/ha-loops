@@ -2,20 +2,22 @@
 
 from __future__ import annotations
 
+import ast
 import collections
 import contextlib
 import datetime as dt
 import io
 import json
 import os
+import subprocess
 import sys
 import threading
-import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import ClassVar
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -88,6 +90,10 @@ class FakeSupervisor(BaseHTTPRequestHandler):
             body, ctype = CORE_LOG.encode(), "text/plain"
         elif path.startswith("/core/api/logbook/"):
             body, ctype = json.dumps(LOGBOOK).encode(), "application/json"
+        elif path in SUPERVISOR and SUPERVISOR[path] is None:  # Core not answering behind the Supervisor's proxy
+            self.send_response(502)
+            self.end_headers()
+            return
         elif path in SUPERVISOR:
             doc = SUPERVISOR[path]
             body, ctype = json.dumps(doc if path.startswith("/core/api") else {"result": "ok", "data": doc}).encode(), "application/json"
@@ -918,9 +924,14 @@ def test_a_peer_name_is_resolved_at_each_request():
     assert seen == ["gone", "a0d7b954-ssh", "a0d7b954-ssh"]
 
 
+def ha_zone() -> ZoneInfo:
+    """Home Assistant's zone as the fake Core reports it; the process's own zone is whatever the suite runs under."""
+    return ZoneInfo(SUPERVISOR["/core/api/config"]["time_zone"])
+
+
 def local_at(hour: int, minute: int, day: int = 20) -> dt.datetime:
-    """An aware instant whose container-local wall time is the given one, whatever zone the suite runs in."""
-    return dt.datetime(2026, 9, day, hour, minute).astimezone(dt.UTC)
+    """The instant, in UTC, whose wall time in Home Assistant's zone is the given one (fold 0 on a clock change)."""
+    return dt.datetime(2026, 9, day, hour, minute, tzinfo=ha_zone()).astimezone(dt.UTC)
 
 
 class Clock:
@@ -932,20 +943,13 @@ class Clock:
 
 
 @pytest.fixture
-def zone():
-    """Set the process's local zone for a test and put it back after."""
-    old = os.environ.get("TZ")
+def zone(monkeypatch):
+    """Set Home Assistant's zone, as the fake Core's /config reports it, for a test; the process zone is not touched."""
 
     def use(name: str) -> None:
-        os.environ["TZ"] = name
-        time.tzset()
+        monkeypatch.setitem(SUPERVISOR, "/core/api/config", {"time_zone": name})
 
-    yield use
-    if old is None:
-        os.environ.pop("TZ", None)
-    else:
-        os.environ["TZ"] = old
-    time.tzset()
+    return use
 
 
 def scheduled(supervisor, tmp_path, clock: Clock, last_run: dt.datetime | None = None, **extra) -> srv.Loops:
@@ -990,8 +994,8 @@ def test_a_skipped_slot_is_settled_once_and_the_next_slot_runs(supervisor, tmp_p
     assert runs_made(loops) == 1 and len(loops.store.state()["missed"]) == 1
 
 
-def test_schedule_math():
-    loops = srv.Loops(options(run_at="03:30"), ".", api=checks.Api("t", base="http://127.0.0.1:9"), now=lambda: NOW)
+def test_schedule_math(supervisor, tmp_path):
+    loops = scheduled(supervisor, tmp_path, Clock(NOW), run_at="03:30")
     assert loops.next_slot(local_at(1, 0)) == local_at(3, 30)
     assert loops.next_slot(local_at(4, 0)) == local_at(3, 30, day=21)
     assert loops.latest_slot(local_at(3, 30)) == local_at(3, 30)
@@ -1179,7 +1183,7 @@ class FakeStop:
 
 
 def local_instant(y: int, mo: int, d: int, h: int, mi: int = 0, sec: int = 0, us: int = 0) -> dt.datetime:
-    return dt.datetime(y, mo, d, h, mi, sec, us).astimezone(dt.UTC)
+    return dt.datetime(y, mo, d, h, mi, sec, us, tzinfo=ha_zone()).astimezone(dt.UTC)
 
 
 def drive(loops: srv.Loops, clock: Clock, start: dt.datetime, until: dt.datetime, events=(), seed: bool = True) -> tuple[list[str | None], list[dt.datetime]]:
@@ -1204,8 +1208,8 @@ def drive(loops: srv.Loops, clock: Clock, start: dt.datetime, until: dt.datetime
 
 
 def expected_slots(loops: srv.Loops, start: dt.datetime, until: dt.datetime) -> list[str]:
-    out, day = [], start.astimezone().date() - dt.timedelta(days=1)
-    while day <= until.astimezone().date():
+    out, day = [], start.astimezone(ha_zone()).date() - dt.timedelta(days=1)
+    while day <= until.astimezone(ha_zone()).date():
         slot = loops.slot_at(day)
         if start < slot <= until - dt.timedelta(minutes=15):
             out.append(day.isoformat())
@@ -1249,7 +1253,7 @@ def test_the_scheduler_ends_every_slot_as_one_run(supervisor, tmp_path, zone, na
         slot = loops.slot_at(dt.date.fromisoformat(slot_id))
         assert dt.timedelta(0) <= when - slot < dt.timedelta(seconds=srv.TICK_SECONDS), (slot_id, when, slot)
         # on the wall clock too: the zone's own rules, not a fixed offset, place the slot (a gap's 02:30 lands at 03:30)
-        wall = when.astimezone().strftime("%H:%M")
+        wall = when.astimezone(ha_zone()).strftime("%H:%M")
         assert wall == run_at or (slot_id == "2026-03-08" and run_at == "02:30" and wall == "03:30"), (slot_id, wall)
 
 
@@ -1522,3 +1526,177 @@ def test_post_run_while_running_answers_409(supervisor, tmp_path):
         assert json.loads(urllib.request.urlopen(base + "/api/schedule.json").read())["running"] is False
     finally:
         http.shutdown()
+
+
+# ------------------------------------------------------------------ the slot is placed in Home Assistant's zone
+
+LOOPS_DIR = Path(__file__).resolve().parent.parent / "loops"
+CHICAGO = ZoneInfo("America/Chicago")
+DATE_RECEIVERS = ("datetime", "date")
+
+
+def process_zone_reads(source: str) -> list[str]:
+    """The calls in `source` that read the process's zone or make a naive time: `.astimezone()` with no zone, and
+    `datetime.now()`, `datetime.today()`, `date.today()`, `datetime.utcnow()` or `fromtimestamp(t)` with none."""
+
+    def receiver(node: ast.expr) -> str | None:
+        return node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else None
+
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+            continue
+        name, on, zoned = node.func.attr, receiver(node.func.value), bool(node.args) or bool(node.keywords)
+        if (
+            (name == "astimezone" and not zoned)
+            or (name in ("now", "today") and on in DATE_RECEIVERS and not zoned)
+            or (name == "utcnow" and on in DATE_RECEIVERS)
+            or (name == "fromtimestamp" and on in DATE_RECEIVERS and len(node.args) < 2 and not any(k.arg == "tz" for k in node.keywords))
+        ):
+            found.append(f"line {node.lineno}: {ast.unparse(node)}")
+    return found
+
+
+def test_the_source_check_sees_a_call_and_not_a_comment_or_a_string():
+    sample = (
+        "import datetime as dt\n"
+        "# now.astimezone() and dt.datetime.now() in a comment\n"
+        "text = 'x.astimezone()'\n"
+        "a = now.astimezone()\n"
+        "b = dt.datetime.now()\n"
+        "c = dt.date.today()\n"
+        "d = dt.datetime.fromtimestamp(0)\n"
+        "ok = (now.astimezone(tz), dt.datetime.now(dt.UTC), self.now(), dt.datetime.fromtimestamp(0, dt.UTC))\n"
+    )
+    assert [f.split(":")[0] for f in process_zone_reads(sample)] == ["line 4", "line 5", "line 6", "line 7"]
+
+
+def test_no_add_on_code_reads_the_process_zone():
+    """The add-on's process has no TZ, so its zone is not Home Assistant's: local time is read through Loops.tz()."""
+    found = {p.name: process_zone_reads(p.read_text(encoding="utf-8")) for p in sorted(LOOPS_DIR.glob("*.py"))}
+    assert len(found) >= 8 and not {n: f for n, f in found.items() if f}
+
+
+SLOT_PROBE = """
+import datetime as dt, json, sys
+sys.path.insert(0, sys.argv[1])
+import server as srv
+
+
+class Core:
+    def core(self, path):
+        return {"time_zone": "America/Chicago"}
+
+
+out = {}
+for run_at in ("21:30", "03:30", "02:30", "01:30", "00:00", "23:59"):
+    loops = srv.Loops({"run_at": run_at}, sys.argv[2], api=Core())
+    for start in (dt.datetime(2026, 3, 6, tzinfo=dt.UTC), dt.datetime(2026, 10, 30, tzinfo=dt.UTC), dt.datetime(2026, 11, 10, tzinfo=dt.UTC)):
+        for h in range(0, 24 * 4, 1):
+            now = start + dt.timedelta(hours=h, minutes=17)
+            out[f"{run_at} {now.isoformat()}"] = [loops.latest_slot(now).isoformat(), loops.next_slot(now).isoformat()]
+print(json.dumps(out, sort_keys=True))
+"""
+
+
+def test_the_slot_does_not_depend_on_the_process_zone(tmp_path):
+    """By effect: the same slots under any process zone, each process reading Home Assistant's zone from its Core."""
+    seen = {}
+    for name in ("UTC", "America/Chicago", "Asia/Kolkata", "Pacific/Kiritimati"):
+        env = {**os.environ, "TZ": name}
+        proc = subprocess.run([sys.executable, "-I", "-c", SLOT_PROBE, str(LOOPS_DIR), str(tmp_path)], env=env, capture_output=True, text=True, timeout=120, check=False)
+        assert proc.returncode == 0, proc.stderr
+        seen[name] = json.loads(proc.stdout)
+    assert len(seen["UTC"]) == 6 * 3 * 96
+    assert all(v == seen["UTC"] for v in seen.values()), [k for k in seen["UTC"] if any(v.get(k) != seen["UTC"][k] for v in seen.values())][:5]
+    assert seen["UTC"]["21:30 2026-11-10T16:17:00+00:00"] == ["2026-11-09T21:30:00-06:00", "2026-11-10T21:30:00-06:00"]
+
+
+@pytest.mark.parametrize(
+    ("run_at", "day", "instant", "wall"),
+    [
+        # 02:30 does not exist on 2026-03-08: read at CST, the offset before the change, it is 08:30 UTC, 03:30 CDT
+        ("02:30", dt.date(2026, 3, 8), dt.datetime(2026, 3, 8, 8, 30, tzinfo=dt.UTC), "03:30 -0500"),
+        # 01:30 happens twice on 2026-11-01: the first, at CDT, the offset before the change, is 06:30 UTC
+        ("01:30", dt.date(2026, 11, 1), dt.datetime(2026, 11, 1, 6, 30, tzinfo=dt.UTC), "01:30 -0500"),
+    ],
+    ids=["skipped", "repeated"],
+)
+def test_a_wall_time_a_clock_change_skips_or_repeats_is_placed_by_the_offset_before_the_change(supervisor, tmp_path, zone, run_at, day, instant, wall):
+    zone("America/Chicago")
+    start = dt.datetime.combine(day, dt.time(0), CHICAGO).astimezone(dt.UTC)
+    clock = Clock(start)
+    loops = scheduled(supervisor, tmp_path, clock, run_at=run_at)
+    slot = loops.slot_at(day)
+    # compared in UTC: Python never calls an instant in a repeated hour equal to one in another zone
+    assert slot.astimezone(dt.UTC) == instant and slot.strftime("%H:%M %z") == wall and slot.date() == day
+    assert loops.next_slot(instant - dt.timedelta(seconds=1)).astimezone(dt.UTC) == instant and loops.latest_slot(instant).astimezone(dt.UTC) == instant
+    # an hour later the wall clock may read the time again; the next slot is the next day's
+    assert loops.next_slot(instant + dt.timedelta(hours=1)) == loops.slot_at(day + dt.timedelta(days=1))
+    # the scheduler runs that night once, at that instant, and records nothing late
+    ran, at = drive(loops, clock, start, start + dt.timedelta(hours=8))
+    assert ran == [day.isoformat()] and dt.timedelta(0) <= at[0] - instant < dt.timedelta(seconds=srv.TICK_SECONDS) and not kinds(loops)
+
+
+@pytest.mark.parametrize("back_after", [9, 11], ids=["inside the grace", "after the grace"])
+def test_a_tick_while_core_does_not_answer_runs_settles_and_skips_nothing(supervisor, tmp_path, zone, monkeypatch, caplog, back_after):
+    zone("America/Chicago")
+    slot = dt.datetime(2026, 11, 11, 21, 30, tzinfo=CHICAGO).astimezone(dt.UTC)
+    clock = Clock(slot - dt.timedelta(minutes=1))
+    loops = scheduled(supervisor, tmp_path, clock, run_at="21:30")
+    loops.store.save_state({"last_run": "2026-11-11T03:30:00+00:00"})
+    before = (tmp_path / "state.json").read_bytes()
+    monkeypatch.setitem(SUPERVISOR, "/core/api/config", None)
+    with caplog.at_level("WARNING", logger="loops"):
+        for minute in range(back_after):
+            clock.at = slot + dt.timedelta(minutes=minute)
+            loops.tick()
+            assert loops.schedule()["next"] is None
+    assert (tmp_path / "state.json").read_bytes() == before and runs_made(loops) == 0
+    assert sum("time zone" in r.getMessage() for r in caplog.records) == 1
+    monkeypatch.setitem(SUPERVISOR, "/core/api/config", {"time_zone": "America/Chicago"})
+    clock.at = slot + dt.timedelta(minutes=back_after)
+    loops.tick()
+    state = loops.store.state()
+    assert state["slots"]["2026-11-10"]["outcome"] == "ran"
+    if back_after <= 10:
+        assert runs_made(loops) == 1 and state["slots"]["2026-11-11"]["outcome"] == "ran" and not kinds(loops)
+    else:
+        assert runs_made(loops) == 0 and state["slots"]["2026-11-11"]["outcome"] == "late" and kinds(loops) == ["late"]
+        assert "the 2026-11-11 21:30 run was skipped" in state["missed"][0]["detail"]
+    assert loops.schedule()["next"] == "2026-11-12T21:30:00-06:00"
+
+
+UPGRADES = [
+    # deploy time (Chicago wall time), last_run as 0.14 left it, slot ids the first tick runs, slot ids it records late
+    ("10:00, the morning after the live run", (2026, 11, 11, 10, 0), "2026-11-11T03:30:00+00:00", [], []),
+    ("21:35, 0.14 stopped before tonight's run", (2026, 11, 11, 21, 35), "2026-11-11T03:30:00+00:00", ["2026-11-11"], []),
+    ("21:35, 0.14 ran tonight at 21:30", (2026, 11, 11, 21, 35), "2026-11-12T03:30:00+00:00", [], []),
+    ("22:00, 0.14 ran tonight at 21:30", (2026, 11, 11, 22, 0), "2026-11-12T03:30:00+00:00", [], []),
+    ("22:00, 0.14 did not run tonight", (2026, 11, 11, 22, 0), "2026-11-11T03:30:00+00:00", [], ["2026-11-11"]),
+]
+
+
+@pytest.mark.parametrize(("name", "deploy", "last_run", "first_runs", "first_late"), UPGRADES, ids=[u[0] for u in UPGRADES])
+def test_the_upgrade_from_the_live_state(supervisor, tmp_path, zone, name, deploy, last_run, first_runs, first_late):
+    """The live 0.14 state: no ledger, the last run at 03:30 UTC, Home Assistant in America/Chicago, and the deploy
+    setting `run_at` to 21:30 so the run stays at 21:30 Chicago time. Nothing runs in the day, no night runs twice."""
+    zone("America/Chicago")
+    at = dt.datetime(*deploy, tzinfo=CHICAGO).astimezone(dt.UTC)
+    clock = Clock(at)
+    loops = scheduled(supervisor, tmp_path, clock, run_at="21:30")
+    loops.store.save_state({"last_run": last_run})
+    # the first tick
+    ran, _ = drive(loops, clock, at, at + dt.timedelta(seconds=1), seed=False)
+    state = loops.store.state()
+    seeded = dt.datetime.fromisoformat(last_run).astimezone(CHICAGO).date().isoformat()
+    assert ran == first_runs and kinds(loops) == ["late"] * len(first_late)
+    assert state["slots"][seeded] == {"outcome": "ran", "at": last_run, "written": last_run}
+    assert sorted(i for i, e in state["slots"].items() if e["outcome"] == "late") == first_late
+    # the nights after: each runs once, at 21:30 Chicago time
+    ran, when = drive(loops, clock, clock.at, dt.datetime(2026, 11, 13, 23, 0, tzinfo=CHICAGO).astimezone(dt.UTC), seed=False)
+    assert ran == [d for d in ("2026-11-11", "2026-11-12", "2026-11-13") if d not in (*first_runs, *first_late, seeded)]
+    for slot_id, t in zip(ran, when, strict=True):
+        local = t.astimezone(CHICAGO)
+        assert local.date().isoformat() == slot_id and local.strftime("%H:%M") == "21:30", (slot_id, local)
+    assert kinds(loops) == ["late"] * len(first_late)

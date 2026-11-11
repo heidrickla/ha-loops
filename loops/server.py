@@ -2,7 +2,7 @@
 
     python3 server.py --options /data/options.json --data /data --port 8095
 
-Once a day at `run_at` (local time) the check suite runs (a run more than ten minutes after its slot is skipped and
+Once a day at `run_at` (a wall time in Home Assistant's zone) the check suite runs (a run more than ten minutes after its slot is skipped and
 recorded, and a run is never started while another is running) against the Supervisor and
 core APIs with the add-on's own token, the last day of the logbook is mined for
 overrides, the HVAC energy per degree-day is brought up to date (loop 7), the
@@ -133,15 +133,31 @@ class Loops:
         self.controller = ctl.Controller(data_dir)
         self.data_dir = data_dir
         self._tz: ZoneInfo | None = None
+        self._zone_error: str | None = None
         self._collector: col.Collector | None = None
         self._first_tried = False
         self.socket = lambda: hass_ws.CoreSocket(os.environ.get("SUPERVISOR_TOKEN", ""))
 
     def tz(self) -> ZoneInfo:
-        """Home Assistant's own time zone, read once; local days are its days."""
+        """Home Assistant's own time zone, read from Core once; local days and the nightly slot are its days. The
+        process's own zone is never read: the add-on's process does not get the container's TZ. Raises while Core
+        does not answer."""
         if self._tz is None:
             self._tz = ZoneInfo(self.api.core("/config")["time_zone"])
         return self._tz
+
+    def zone_known(self) -> bool:
+        """Whether Home Assistant's zone could be read. A failed read is logged once while its error stays the same."""
+        try:
+            self.tz()
+        except Exception as err:
+            error = f"{type(err).__name__}: {err}"
+            if error != self._zone_error:
+                LOG.warning("the nightly slot waits for Home Assistant's time zone: %s", error)
+                self._zone_error = error
+            return False
+        self._zone_error = None
+        return True
 
     @property
     def collector(self) -> col.Collector:
@@ -402,17 +418,20 @@ class Loops:
         return None
 
     def slot_at(self, day: dt.date) -> dt.datetime:
-        """The instant `run_at` falls on `day`, on the container's clock; the zone's own rules place it."""
+        """The instant `run_at` falls on `day` in Home Assistant's zone, as a wall time in that zone. On a clock change
+        the offset in force before the change places it (fold 0): a wall time the change skips runs at the instant it
+        would have had, an hour later on the wall clock, and a wall time the change repeats runs at its first occurrence."""
         hh, mm = (self.options.get("run_at") or "03:30").split(":")
-        return dt.datetime.combine(day, dt.time(int(hh), int(mm))).astimezone()
+        tz = self.tz()
+        return dt.datetime.combine(day, dt.time(int(hh), int(mm)), tzinfo=tz).astimezone(dt.UTC).astimezone(tz)
 
     def latest_slot(self, now: dt.datetime) -> dt.datetime:
-        day = now.astimezone().date()
+        day = now.astimezone(self.tz()).date()
         slot = self.slot_at(day)
         return slot if slot <= now else self.slot_at(day - dt.timedelta(days=1))
 
     def next_slot(self, now: dt.datetime) -> dt.datetime:
-        day = now.astimezone().date()
+        day = now.astimezone(self.tz()).date()
         slot = self.slot_at(day)
         return slot if slot > now else self.slot_at(day + dt.timedelta(days=1))
 
@@ -447,8 +466,11 @@ class Loops:
     def tick(self) -> None:
         """Judge every slot that has come, once; the scheduler calls it every TICK_SECONDS. The latest runs within
         SLOT_GRACE of its time, and every other slot without an outcome is recorded as skipped, so each slot ends
-        once whatever the clock or the process did. A busy lock leaves all of it for a later tick."""
+        once whatever the clock or the process did. A busy lock, or Core not answering with Home Assistant's zone,
+        leaves all of it for a later tick: nothing is run, settled or written until a slot can be placed."""
         now = self.now()
+        if not self.zone_known():
+            return
         raw = self.store.state()
         state = self.ledgered(raw, now)
         if not (self.first_run_due(state) or self.unsettled(now, state) or state["slots"] != raw.get("slots")):
@@ -484,7 +506,8 @@ class Loops:
         state = self.store.state()
         return {
             "run_at": self.options.get("run_at") or "03:30",
-            "next": self.next_slot(self.now()).isoformat(timespec="seconds"),
+            # no zone, no slot: the page still gets what did not run
+            "next": self.next_slot(self.now()).isoformat(timespec="seconds") if self.zone_known() else None,
             "running": self.lock.locked(),
             "last_run": state.get("last_run"),
             "missed": state.get("missed", []),
