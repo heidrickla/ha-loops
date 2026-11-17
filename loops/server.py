@@ -50,6 +50,8 @@ LOG = logging.getLogger("loops")
 SLOT_GRACE = dt.timedelta(minutes=10)
 # Home Assistant's zone is read again this often, so a zone changed in Home Assistant reaches the slot and the days.
 ZONE_REFRESH = dt.timedelta(minutes=10)
+# Lines about store files set aside, kept on disk until a state write carries them.
+STORE_NOTICES = "store_notices.jsonl"
 # The backup sweep's removals, one line each, written before each is asked for.
 SWEEP_JOURNAL = "backup_sweep.jsonl"
 # The scheduler looks at the clock this often, far inside SLOT_GRACE, so no slot waits on a long sleep.
@@ -89,19 +91,28 @@ def _aware(value) -> dt.datetime:
 
 
 def state_shape(doc) -> None:
-    """Raise unless the scheduler's fields are in the shape it reads them: the last run, the ledger, the running mark
-    and the page's lines. The checks' own keys are theirs, each read under its own guard."""
+    """Raise unless the scheduler's fields have the types its readers use: the last run, the ledger and its entries,
+    the running mark and the page's lines. The checks' own keys are theirs, each read under its own guard."""
     if not isinstance(doc, dict):
         raise TypeError("not an object")
     if doc.get("last_run") is not None:
         _aware(doc["last_run"])
-    for day, entry in (doc.get("slots") or {}).items():
-        dt.date.fromisoformat(day)
-        _aware(entry["at"])
-        if entry.get("written") is not None:
-            _aware(entry["written"])
+    if not isinstance(doc.get("last_run_unknown", False), bool):
+        raise TypeError("last_run_unknown is not a flag")
+    slots = doc.get("slots")
+    if slots is not None:
+        if not isinstance(slots, dict):
+            raise TypeError("the ledger is not an object")
+        for day, entry in slots.items():
+            dt.date.fromisoformat(day)
+            if not isinstance(entry, dict) or not isinstance(entry.get("outcome"), str):
+                raise TypeError(f"the ledger entry {day} is not an outcome")
+            _aware(entry["at"])
+            for key in ("written", "slot"):
+                if entry.get(key) is not None:
+                    _aware(entry[key])
     running = doc.get("running")
-    if running is not None and not isinstance(running["started"], str):
+    if running is not None and not (isinstance(running, dict) and isinstance(running.get("started"), str)):
         raise TypeError("running mark without its start")
     missed = doc.get("missed", [])
     if not isinstance(missed, list) or not all(isinstance(m, dict) for m in missed):
@@ -118,20 +129,92 @@ def latest_shape(doc) -> None:
         raise TypeError("not a run record")
 
 
+def sync_dir(path: str) -> None:
+    """Make a rename in `path` durable. A directory cannot be opened for this on every platform; there it is skipped."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def write_durably(path: str, text: str) -> None:
+    """Replace `path` atomically and durably: the new contents reach the disk before the rename, and the rename before
+    this returns, so a power cut leaves the old file or the new one, never an empty or torn one."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+    sync_dir(os.path.dirname(path))
+
+
+def append_line(path: str, doc: dict) -> None:
+    """Append one JSON line and make it durable. A last line an earlier write left torn (a full disk, a power cut) is
+    closed first, so it cannot run into this one."""
+    line = json.dumps(doc, separators=(",", ":")).encode() + b"\n"
+    with open(path, "a+b") as fh:
+        fh.seek(0, os.SEEK_END)
+        if fh.tell():
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) != b"\n":
+                line = b"\n" + line
+        fh.write(line)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def read_lines(path: str) -> list[dict]:
+    """The JSON objects of a line file; a line that cannot be read is passed over."""
+    if not os.path.exists(path):
+        return []
+    out = []
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                out.append(entry)
+    return out
+
+
 class Store:
-    """The run record and the state. A file that cannot be read in the shape its reader needs is set aside under a
-    name of its own and read as absent, with a line on the page, so it never stops the scheduler or a run."""
+    """The run record and the state, written atomically and durably. A file that cannot be read in the shape its
+    reader needs is set aside under a name of its own and read as absent, with a line on the page kept on disk until a
+    state write carries it. A state that is unreadable or lost after the add-on has run is rebuilt from the run record:
+    only a store that never existed is a new install, so a lost store never makes a run due outside a slot."""
 
     def __init__(self, data_dir: str, now=None):
         self.dir = data_dir
         self.now = now or (lambda: dt.datetime.now(dt.UTC))
         os.makedirs(os.path.join(data_dir, "findings"), exist_ok=True)
-        # Lines about files set aside, written with the next state; reentrant because rebuilding the state reads latest.json.
-        self._aside: list[dict] = []
+        # reentrant: rebuilding the state reads the run record, and a read can set a file aside and add a notice
         self._mend = threading.RLock()
 
-    def _read(self, name: str, default, shape, rebuild=None):
-        path = os.path.join(self.dir, name)
+    def _path(self, name: str) -> str:
+        return os.path.join(self.dir, name)
+
+    def notice(self, detail: str) -> None:
+        """A line for the page about the store, on disk until a state write carries it."""
+        LOG.warning(detail)
+        stamp = self.now().astimezone(dt.UTC).isoformat(timespec="seconds")
+        with self._mend:
+            append_line(self._path(STORE_NOTICES), {"kind": "unreadable", "at": stamp, "recorded": stamp, "detail": detail})
+
+    def notices(self) -> list[dict]:
+        """The lines not yet carried by a state write."""
+        return read_lines(self._path(STORE_NOTICES))
+
+    def _read(self, name: str, default, shape):
+        path = self._path(name)
         with self._mend:
             if not os.path.exists(path):
                 return default
@@ -142,49 +225,57 @@ class Store:
                 return doc
             except (ValueError, TypeError, KeyError, AttributeError) as err:
                 why = f"{type(err).__name__}: {err}"[:200]
-            at = self.now().astimezone(dt.UTC)
-            aside = f"{name}.unreadable-{at:%Y%m%dT%H%M%SZ}"
-            os.replace(path, os.path.join(self.dir, aside))
-            detail = f"{name} could not be read ({why}); it is kept as {aside} and read as empty"
-            LOG.warning(detail)
-            stamp = at.isoformat(timespec="seconds")
-            self._aside.append({"kind": "unreadable", "at": stamp, "recorded": stamp, "detail": detail})
-            return rebuild() if rebuild else default
+            aside = f"{name}.unreadable-{self.now().astimezone(dt.UTC):%Y%m%dT%H%M%SZ}"
+            os.replace(path, self._path(aside))
+            sync_dir(self.dir)
+            self.notice(f"{name} could not be read ({why}); it is kept as {aside} and read as empty")
+            return default
 
     def _write(self, name: str, doc) -> None:
-        path = os.path.join(self.dir, name)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(doc, fh)
-        os.replace(tmp, path)
+        write_durably(self._path(name), json.dumps(doc))
+
+    def ran_before(self) -> bool:
+        """Whether the add-on has run here: a run record, a run's findings or a store file set aside."""
+        names = os.listdir(self.dir)
+        return any(n in ("latest.json", "history.json") or ".unreadable-" in n for n in names) or bool(os.listdir(self._path("findings")))
+
+    def last_run(self) -> str | None:
+        """The last run the run record holds: latest.json, else the newest row of history.json."""
+        latest = self.latest()
+        history = [] if latest else self.history()
+        for at in [latest["ran_at"]] if latest else [r["ran_at"] for r in history[-1:]]:
+            try:
+                _aware(at)
+            except (TypeError, ValueError):
+                return None
+            return at
+        return None
 
     def state(self) -> dict:
         with self._mend:
-            doc = self._read("state.json", None, state_shape, self._rebuilt_state)
+            existed = os.path.exists(self._path("state.json"))
+            doc = self._read("state.json", None, state_shape)
             if doc is not None:
                 return doc
-            if self.latest() is None:
+            if not self.ran_before():
                 return {}  # a new install: its first run runs at start
-            # Absent while a run record exists is a state lost, not a new install, and must not run the night at midday.
-            detail = "state.json was missing while latest.json holds a run; the schedule starts again from that run"
-            LOG.warning(detail)
-            stamp = self.now().astimezone(dt.UTC).isoformat(timespec="seconds")
-            self._aside.append({"kind": "unreadable", "at": stamp, "recorded": stamp, "detail": detail})
-            return self._rebuilt_state()
-
-    def _rebuilt_state(self) -> dict:
-        """A state set aside or lost starts again from the run record: its last run seeds the ledger, as an upgrade from
-        0.14 does, so the day goes on without a run and the next slot runs."""
-        latest = self.latest()
-        return self.save_state({"last_run": latest["ran_at"]} if latest else {})
+            if not existed:
+                self.notice("state.json was missing though the add-on has run here; the schedule starts again from the last run it can read")
+            last = self.last_run()
+            # with no readable time the latest slot is taken as settled: the next slot runs, nothing before it
+            return self.save_state({"last_run": last} if last else {"last_run_unknown": True})
 
     def save_state(self, state: dict) -> dict:
-        """Write the state with the lines about files set aside since the last write; return what was written."""
+        """Write the state with the notices not yet carried; return what was written."""
         with self._mend:
-            if self._aside:
-                state = {**state, "missed": [*state.get("missed", []), *self._aside][-MISSED_KEPT:]}
+            have = state.get("missed", [])
+            pending = [n for n in self.notices() if n not in have]
+            if pending:
+                state = {**state, "missed": [*have, *pending][-MISSED_KEPT:]}
             self._write("state.json", state)
-            self._aside = []
+            if os.path.exists(self._path(STORE_NOTICES)):
+                os.remove(self._path(STORE_NOTICES))
+                sync_dir(self.dir)
             return state
 
     def latest(self) -> dict | None:
@@ -359,24 +450,11 @@ class Loops:
     def journal_removal(self, run: str, row: dict) -> None:
         """A line per removal, written before Core is asked: the run's own record is written only when the run ends,
         so a run stopped partway names what it removed from here."""
-        with open(os.path.join(self.data_dir, SWEEP_JOURNAL), "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"run": run, "backup_id": row["backup_id"], "name": row["name"], "date": row["date"]}) + "\n")
+        append_line(os.path.join(self.data_dir, SWEEP_JOURNAL), {"run": run, "backup_id": row["backup_id"], "name": row["name"], "date": row["date"]})
 
     def removals_asked(self, run: str) -> list[dict]:
         """The removals the run that started at `run` asked for; a line that cannot be read is passed over."""
-        path = os.path.join(self.data_dir, SWEEP_JOURNAL)
-        if not os.path.exists(path):
-            return []
-        out = []
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                try:
-                    entry = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(entry, dict) and entry.get("run") == run:
-                    out.append(entry)
-        return out
+        return [e for e in read_lines(os.path.join(self.data_dir, SWEEP_JOURNAL)) if e.get("run") == run]
 
     def backup_slugs(self) -> list[str]:
         """The slugs the Supervisor lists; a reply without the list raises rather than reading as empty."""
@@ -412,22 +490,50 @@ class Loops:
         """The state with its slot ledger, as `now` can trust it. An entry carries the clock reading it was
         written under (`written`); one written after `now` came from a clock that was ahead, so it stands for
         no slot and is dropped. A state from before the ledger (0.14) has every slot up to its `last_run`
-        settled as ran, recorded nowhere, so an upgrade neither repeats a run nor reports a skip."""
+        settled as ran, recorded nowhere, so an upgrade neither repeats a run nor reports a skip; one rebuilt with
+        its last run unreadable has the latest slot settled as unknown, so the next slot runs and nothing before it.
+        An entry is keyed by its local date and records where its slot was placed; `replaced` judges an entry whose
+        slot a zone or `run_at` change moved."""
         slots = state.get("slots")
         if slots is None:
             slots = {}
             if state.get("last_run"):
                 last = dt.datetime.fromisoformat(state["last_run"])
                 slots[self.latest_slot(last).date().isoformat()] = {"outcome": "ran", "at": state["last_run"], "written": state["last_run"]}
-        kept = {i: e for i, e in slots.items() if dt.datetime.fromisoformat(e.get("written") or e["at"]) <= now}
+            elif state.get("last_run_unknown"):
+                # the add-on ran before and when is lost: the latest slot counts as settled, so the next one runs
+                stamp = now.isoformat(timespec="seconds")
+                slots[self.latest_slot(now).date().isoformat()] = {"outcome": "unknown", "at": stamp, "written": stamp}
+        trusted = {i: e for i, e in slots.items() if _aware(e.get("written") or e["at"]) <= now}
+        newest = max((_aware(e.get("written") or e["at"]) for e in trusted.values()), default=None)
+        kept = {i: e for i, e in ((i, self.replaced(i, e, newest)) for i, e in trusted.items()) if e is not None}
         return {**state, "slots": kept}
+
+    def placed(self, day: str) -> str:
+        """Where the slot of `day` falls now, as a UTC instant: each outcome records it, so a zone or `run_at` change shows."""
+        return self.slot_at(dt.date.fromisoformat(day)).astimezone(dt.UTC).isoformat(timespec="seconds")
+
+    def replaced(self, day: str, entry: dict, newest: dt.datetime | None) -> dict | None:
+        """The outcome for `day` after a zone or `run_at` change may have moved its slot. It stands where the slot was not
+        moved, or where the scheduler judged the ledger at or after the slot's new time (`newest`, the latest outcome
+        written), and then takes the new place so it is judged once. Otherwise it was written for an instant the night
+        no longer has and is dropped: the night runs at its new time, or is recorded as skipped when that has passed.
+        An outcome from before 0.15.1 records no place and stands."""
+        if entry.get("slot") is None or self._tz is None:
+            return entry
+        place = self.placed(day)
+        if entry["slot"] == place:
+            return entry
+        if newest is not None and newest >= _aware(place) - SLOT_GRACE:
+            return {**entry, "slot": place}
+        return None
 
     def settle(self, state: dict, slot_id: str, outcome: str, at: str) -> None:
         """Write a slot's outcome, once: ran, late, failed or interrupted, and never changed while it stands.
         The caller saves the state."""
         slots = state["slots"]
         if slot_id not in slots:
-            slots[slot_id] = {"outcome": outcome, "at": at, "written": self.now().isoformat(timespec="seconds")}
+            slots[slot_id] = {"outcome": outcome, "at": at, "written": self.now().isoformat(timespec="seconds"), "slot": self.placed(slot_id)}
             for old in sorted(slots)[:-SLOTS_KEPT]:
                 del slots[old]
 
@@ -507,6 +613,7 @@ class Loops:
             "optional": optional,
         }
         new_state["last_run"] = run["ran_at"]
+        new_state.pop("last_run_unknown", None)
         if slot_id:
             self.settle(new_state, slot_id, "ran", run["ran_at"])
         # The record first; the state write settles the slot and clears the mark, so it is the one commit point.
@@ -634,18 +741,20 @@ class Loops:
 
     def first_run_due(self, state: dict) -> bool:
         """No run ever completed, and none was attempted since this process started."""
-        return not state.get("last_run") and not self._first_tried
+        return not state.get("last_run") and not state.get("last_run_unknown") and not self._first_tried
 
     def schedule(self) -> dict:
         """When the nightly run is due and what did not run: skipped nights and runs that did not finish."""
         state = self.store.state()
+        missed = state.get("missed", [])
         return {
             "run_at": self.options.get("run_at") or "03:30",
             # no zone, no slot: the page still gets what did not run
             "next": self.next_slot(self.now()).isoformat(timespec="seconds") if self.zone_known() else None,
             "running": self.lock.locked(),
             "last_run": state.get("last_run"),
-            "missed": state.get("missed", []),
+            # a notice about a store file set aside shows before a state write carries it
+            "missed": [*missed, *(n for n in self.store.notices() if n not in missed)],
         }
 
     def scheduler(self, stop: threading.Event) -> None:

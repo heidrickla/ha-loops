@@ -1321,6 +1321,7 @@ def seq_ahead_hours_then_back(loops, clock, slot, day):
 
 
 def seq_run_at_moved_later(loops, clock, slot, day):
+    # the night ran at the old time; its new time has not come, so it runs then as well
     return [(slot + dt.timedelta(minutes=30), lambda: loops.options.update(run_at="23:00"))], 3, []
 
 
@@ -1340,7 +1341,7 @@ SEQUENCES = {
     "paused one night": pause(1),
     "paused four nights": pause(4),
 }
-REPEATS = {"stepped back an hour after the slot ran", "ahead a day, then back", "ahead hours, then back"}
+REPEATS = {"stepped back an hour after the slot ran", "ahead a day, then back", "ahead hours, then back", "run_at moved later after the night ran"}
 WINDOWS = [("UTC", "03:30", (2026, 9, 21)), ("America/Chicago", "02:30", (2026, 3, 8)), ("America/Chicago", "01:30", (2026, 11, 1))]
 
 
@@ -1716,6 +1717,12 @@ def bad_states() -> dict[str, bytes]:
         "a last run that is not a time": {"last_run": 5},
         "a running mark that is not an object": {"last_run": last, "running": "x"},
         "missed that is not a list": {"last_run": last, "missed": {"kind": "late"}},
+        "a ledger that is a list": {"last_run": last, "slots": []},
+        "a ledger that is an empty string": {"last_run": last, "slots": ""},
+        "a ledger that is zero": {"last_run": last, "slots": 0},
+        "a ledger that is false": {"last_run": last, "slots": False},
+        "a ledger entry that is a string": {"last_run": last, "slots": {"2026-09-18": "ran"}},
+        "a last run that is an empty string": {"last_run": ""},
     }
     return {"empty": b"", "truncated": b'{"last_run": "2026-09-', **{k: json.dumps(v).encode() for k, v in shaped.items()}}
 
@@ -1897,3 +1904,169 @@ def test_another_loops_record_that_cannot_be_read_is_a_warning_every_night_and_s
     loops.tick()
     assert loops.store.state()["slots"]["2026-09-20"]["outcome"] == "ran"
     assert any(f["severity"] == "warn" and f["title"].startswith(title) for f in loops.store.latest()["findings"])
+
+
+# ------------------------------------------------------------------ round two: a store lost whole, the ledger's types, a westward zone, notices and the journal
+
+
+def runs_spied(loops: srv.Loops) -> list[str | None]:
+    made: list[str | None] = []
+    real = loops._run
+
+    def spy(slot_id=None):
+        made.append(slot_id)
+        return real(slot_id)
+
+    loops._run = spy
+    return made
+
+
+LOST = {
+    "state and latest empty": {"state.json": b"", "latest.json": b""},
+    "state missing, latest unreadable": {"state.json": None, "latest.json": b"{"},
+    "all three empty": {"state.json": b"", "latest.json": b"", "history.json": b""},
+    "all three missing, the findings stay": {"state.json": None, "latest.json": None, "history.json": None},
+}
+
+
+@pytest.mark.parametrize("files", list(LOST.values()), ids=list(LOST))
+def test_a_store_lost_after_a_night_never_runs_outside_a_slot(supervisor, tmp_path, files):
+    clock = Clock(local_at(3, 30, day=19))
+    loops = scheduled(supervisor, tmp_path, clock, last_run=local_at(3, 30, day=18))
+    loops.tick()
+    for name, content in files.items():
+        if content is None:
+            (tmp_path / name).unlink()
+        else:
+            (tmp_path / name).write_bytes(content)
+    made = runs_spied(loops)
+    for hour in (9, 14, 20):  # a power cut right after the night: the rest of the day runs nothing
+        clock.at = local_at(hour, 0, day=19)
+        loops.tick()
+    assert made == []
+    clock.at = local_at(3, 30, day=20)
+    loops.tick()
+    assert made == ["2026-09-20"]
+
+
+def test_a_store_that_never_existed_is_a_new_install_and_runs_at_start(supervisor, tmp_path):
+    loops = scheduled(supervisor, tmp_path, Clock(local_at(14, 0, day=19)))
+    made = runs_spied(loops)
+    loops.tick()
+    assert made == ["2026-09-19"]
+
+
+@pytest.mark.parametrize(("before", "change_at"), [("Asia/Tokyo", (2026, 11, 16, 13)), ("UTC", (2026, 11, 16, 22))], ids=["Tokyo to Chicago", "UTC corrected to Chicago"])
+def test_a_westward_zone_change_runs_the_night_it_moved_later(supervisor, tmp_path, zone, before, change_at):
+    zone(before)
+    start = dt.datetime(2026, 11, 16, 0, 0, tzinfo=dt.UTC)
+    change = dt.datetime(*change_at, tzinfo=dt.UTC)
+    clock = Clock(start)
+    loops = scheduled(supervisor, tmp_path, clock, run_at="21:30")
+    until = dt.datetime(2026, 11, 17, 23, 0, tzinfo=CHICAGO).astimezone(dt.UTC)
+    _ran, at = drive(loops, clock, start, until, [(change, lambda: zone("America/Chicago"))])
+    before_change = [t for t in at if t < change]
+    assert len(before_change) == 1 and before_change[0].astimezone(ZoneInfo(before)).strftime("%d %H:%M") == "16 21:30"
+    # every night of the new zone after the change runs: none is taken as already run
+    after = [t.astimezone(CHICAGO).strftime("%Y-%m-%d %H:%M") for t in at if t >= change]
+    assert after == ["2026-11-16 21:30", "2026-11-17 21:30"], after
+    assert not kinds(loops)
+
+
+def test_a_notice_about_a_file_set_aside_survives_a_restart_on_a_quiet_day(supervisor, tmp_path):
+    clock = Clock(local_at(3, 30, day=19))
+    loops = scheduled(supervisor, tmp_path, clock, last_run=local_at(3, 30, day=18))
+    loops.tick()
+    (tmp_path / "latest.json").write_bytes(b"{")
+    clock.at = local_at(14, 0, day=19)
+    assert loops.store.latest() is None  # the page asks; nothing else is written that day
+    again = scheduled(supervisor, tmp_path, clock)  # the add-on restarts
+    missed = again.schedule()["missed"]
+    assert [m["kind"] for m in missed] == ["unreadable"] and "latest.json" in missed[0]["detail"]
+    clock.at = local_at(3, 30, day=20)
+    again.tick()  # written with the night, once
+    assert [m["kind"] for m in again.schedule()["missed"]] == ["unreadable"] and kinds(again) == ["unreadable"]
+
+
+def test_a_torn_journal_line_does_not_swallow_the_next_runs_removal(tmp_path):
+    loops = srv.Loops(options(), str(tmp_path), api=ZoneOnly())
+    (tmp_path / "backup_sweep.jsonl").write_bytes(b'{"run": "2026-11-07T09:30:00+00:00", "backup_id": "x"')  # a full disk cut it short
+    loops.journal_removal("2026-11-08T09:30:00+00:00", {"backup_id": "old2", "name": "pre-x", "date": "2026-11-01T00:00:00+00:00"})
+    assert [e["backup_id"] for e in loops.removals_asked("2026-11-08T09:30:00+00:00")] == ["old2"]
+
+
+def test_store_writes_reach_the_disk_before_they_replace_the_old_file(tmp_path, monkeypatch):
+    import stat
+
+    events = []
+    real_fsync, real_replace = os.fsync, os.replace
+
+    def fsync(fd):
+        events.append(("fsync", "dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file"))
+        real_fsync(fd)
+
+    def replace(a, b):
+        events.append(("replace", os.path.basename(b)))
+        real_replace(a, b)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(os, "replace", replace)
+    srv.Store(str(tmp_path)).save_state({"last_run": "2026-09-19T08:30:00+00:00"})
+    assert events == [("fsync", "file"), ("replace", "state.json"), ("fsync", "dir")]
+
+
+def test_a_run_at_moved_later_after_the_night_ran_runs_the_night_at_its_new_time(supervisor, tmp_path):
+    clock = Clock(local_at(3, 30, day=20))
+    loops = scheduled(supervisor, tmp_path, clock, last_run=local_at(3, 30, day=19))
+    loops.tick()
+    loops.options["run_at"] = "23:00"
+    made = runs_spied(loops)
+    for at in (local_at(10, 0, day=20), local_at(10, 1, day=20), local_at(23, 0, day=20), local_at(23, 30, day=20), local_at(9, 0, day=21), local_at(23, 0, day=21)):
+        clock.at = at
+        loops.tick()
+    assert made == ["2026-09-20", "2026-09-21"] and not kinds(loops)
+
+
+def test_a_slot_moved_later_does_not_judge_the_past_nights_again(supervisor, tmp_path):
+    clock = Clock(local_at(3, 30, day=17))
+    loops = scheduled(supervisor, tmp_path, clock, last_run=local_at(3, 30, day=16))
+    for at in (local_at(3, 30, day=17), local_at(9, 0, day=18), local_at(3, 30, day=19), local_at(3, 30, day=20)):
+        clock.at = at
+        loops.tick()
+    assert kinds(loops) == ["late"]  # the 18th
+    loops.options["run_at"] = "23:00"
+    made = runs_spied(loops)
+    for at in (local_at(4, 0, day=20), local_at(4, 1, day=20), local_at(12, 0, day=20)):
+        clock.at = at
+        loops.tick()
+    # the 17th to the 19th were judged under the old time; only the 20th, whose new time is to come, is open
+    assert made == [] and kinds(loops) == ["late"]
+    assert sorted(loops.store.state()["slots"]) == ["2026-09-16", "2026-09-17", "2026-09-18", "2026-09-19"]
+
+
+def test_a_westward_zone_change_while_down_through_the_new_slot_records_the_night_skipped(supervisor, tmp_path, zone):
+    zone("Asia/Tokyo")
+    clock = Clock(dt.datetime(2026, 11, 16, 21, 30, tzinfo=ZoneInfo("Asia/Tokyo")))
+    loops = scheduled(supervisor, tmp_path, clock, run_at="21:30", last_run=clock() - dt.timedelta(days=1))
+    made = runs_spied(loops)
+    loops.tick()
+    assert made == ["2026-11-16"]
+    zone("America/Chicago")
+    clock.at = dt.datetime(2026, 11, 16, 23, 0, tzinfo=CHICAGO)  # down from the change until after Chicago's 21:30
+    loops.tick()
+    # the night of the 16th in Chicago did not run; Tokyo's run of that date does not stand in for it
+    assert made == ["2026-11-16"] and kinds(loops) == ["late"]
+
+
+def test_a_store_rebuilt_from_the_run_history_records_the_nights_since_its_last_run(supervisor, tmp_path):
+    clock = Clock(local_at(3, 30, day=16))
+    loops = scheduled(supervisor, tmp_path, clock, last_run=local_at(3, 30, day=15))
+    loops.tick()
+    # the add-on was paused three nights; state.json and latest.json were lost with it, history.json was not
+    (tmp_path / "state.json").write_bytes(b"")
+    (tmp_path / "latest.json").unlink()
+    made = runs_spied(loops)
+    clock.at = local_at(14, 0, day=19)
+    loops.tick()
+    late = [m for m in loops.store.state()["missed"] if m["kind"] == "late"]
+    assert made == [] and len(late) == 1 and late[0]["count"] == 3, late
