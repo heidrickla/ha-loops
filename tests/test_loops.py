@@ -10,6 +10,7 @@ import io
 import json
 import os
 import subprocess
+import tempfile
 import sys
 import threading
 import urllib.error
@@ -20,6 +21,8 @@ from typing import ClassVar
 from zoneinfo import ZoneInfo
 
 import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "loops"))
 import checks
@@ -967,6 +970,21 @@ def kinds(loops: srv.Loops) -> list[str]:
     return [m["kind"] for m in loops.store.state().get("missed", [])]
 
 
+def day_of(loops: srv.Loops, key: str | None) -> str | None:
+    """A ledger key (a slot's UTC instant) as the local date of its slot."""
+    return key if key is None or len(key) == 10 else dt.datetime.fromisoformat(key).astimezone(loops.tz()).date().isoformat()
+
+
+def key_of(loops: srv.Loops, day: str) -> str:
+    return loops.slot_key(loops.slot_at(dt.date.fromisoformat(day)))
+
+
+def by_day(loops: srv.Loops, state: dict | None = None) -> dict[str, dict]:
+    """The ledger by the local date of each slot."""
+    state = loops.store.state() if state is None else state
+    return {day_of(loops, k): e for k, e in state["slots"].items()}
+
+
 @pytest.mark.parametrize(("late_min", "runs"), [(0, 1), (9, 1), (10, 1), (11, 0), (600, 0)])
 def test_run_starts_only_within_ten_minutes_of_its_slot(supervisor, tmp_path, late_min, runs):
     clock = Clock(local_at(3, 30) + dt.timedelta(minutes=late_min))
@@ -1013,7 +1031,7 @@ def test_a_store_that_never_completed_a_run_runs_at_start(supervisor, tmp_path):
 def test_a_first_run_that_never_finished_runs_again_at_the_next_start(supervisor, tmp_path):
     clock = Clock(local_at(14, 0))
     loops = scheduled(supervisor, tmp_path, clock)
-    loops.store.save_state({"running": {"started": local_at(13, 50).isoformat(timespec="seconds"), "slot": "2026-09-20"}})
+    loops.store.save_state({"running": {"started": local_at(13, 50).isoformat(timespec="seconds"), "slot": key_of(loops, "2026-09-20")}})
     loops.tick()
     assert kinds(loops) == ["interrupted"] and runs_made(loops) == 1
 
@@ -1061,16 +1079,16 @@ def test_a_run_is_marked_running_until_it_is_saved(supervisor, tmp_path, monkeyp
 
     monkeypatch.setattr(checks, "run_all", spy)
     loops.tick()
-    assert seen["state"]["running"] == {"started": clock().isoformat(timespec="seconds"), "slot": "2026-09-20"} and seen["locked"]
+    assert seen["state"]["running"] == {"started": clock().isoformat(timespec="seconds"), "slot": key_of(loops, "2026-09-20")} and seen["locked"]
     state = loops.store.state()
-    assert "running" not in state and not kinds(loops) and state["slots"]["2026-09-20"]["outcome"] == "ran"
+    assert "running" not in state and not kinds(loops) and by_day(loops, state)["2026-09-20"]["outcome"] == "ran"
 
 
 def test_a_run_left_running_is_marked_failed_and_not_resumed(supervisor, tmp_path):
     started = local_at(3, 30)
     clock = Clock(started + dt.timedelta(minutes=6))  # restarted 6 minutes into the slot: inside the grace
     loops = scheduled(supervisor, tmp_path, clock, last_run=local_at(3, 30, day=19))
-    loops.store.save_state({**loops.store.state(), "running": {"started": started.isoformat(timespec="seconds"), "slot": "2026-09-20"}})
+    loops.store.save_state({**loops.store.state(), "running": {"started": started.isoformat(timespec="seconds"), "slot": key_of(loops, "2026-09-20")}})
     loops.tick()
     state = loops.store.state()
     assert runs_made(loops) == 0 and "running" not in state
@@ -1124,7 +1142,7 @@ def test_save_run_raising_leaves_nothing_settled(supervisor, tmp_path, monkeypat
     with pytest.raises(Crash):
         loops.tick()
     state = loops.store.state()
-    assert state["last_run"] == local_at(3, 30, day=19).isoformat(timespec="seconds") and "2026-09-20" not in state["slots"] and "running" in state
+    assert state["last_run"] == local_at(3, 30, day=19).isoformat(timespec="seconds") and "2026-09-20" not in by_day(loops, state) and "running" in state
 
 
 def test_the_run_record_exists_before_the_state_commit(supervisor, tmp_path, monkeypatch):
@@ -1134,13 +1152,13 @@ def test_the_run_record_exists_before_the_state_commit(supervisor, tmp_path, mon
         loops.tick()
     assert runs_made(loops) == 1 and (tmp_path / "latest.json").exists()
     state = json.loads((tmp_path / "state.json").read_text())
-    assert "2026-09-20" not in state["slots"] and "running" in state
+    assert "2026-09-20" not in by_day(loops, state) and "running" in state
     # the next holder finds the saved record and finishes the commit: not reported unfinished, not repeated
     again = srv.Loops(options(notify_target=""), str(tmp_path), api=checks.Api("test-token", base=supervisor), now=loops.now)
     again.tick()
     state = again.store.state()
     assert not kinds(again) and "running" not in state and runs_made(again) == 1
-    assert state["slots"]["2026-09-20"]["outcome"] == "ran" and state["last_run"] == state["slots"]["2026-09-20"]["at"]
+    assert by_day(loops, state)["2026-09-20"]["outcome"] == "ran" and state["last_run"] == by_day(loops, state)["2026-09-20"]["at"]
 
 
 def test_a_first_run_whose_commit_was_lost_is_not_repeated(supervisor, tmp_path, monkeypatch):
@@ -1162,7 +1180,7 @@ def test_a_slot_id_ahead_of_the_clock_matches_no_slot(supervisor, tmp_path):
     loops.store.save_state({**loops.store.state(), "slots": {"2026-09-19": entry(19), "2026-09-25": entry(25)}})
     loops.tick()
     state = loops.store.state()
-    assert runs_made(loops) == 1 and not kinds(loops) and "2026-09-25" not in state["slots"]
+    assert runs_made(loops) == 1 and not kinds(loops) and "2026-09-25" not in by_day(loops, state)
 
 
 class FakeStop:
@@ -1198,7 +1216,7 @@ def drive(loops: srv.Loops, clock: Clock, start: dt.datetime, until: dt.datetime
     real = loops._run
 
     def spy(slot_id=None):
-        ran.append(slot_id)
+        ran.append(day_of(loops, slot_id))
         at.append(clock.at)
         return real(slot_id)
 
@@ -1221,7 +1239,7 @@ def assert_every_slot_ends_once(loops, ran, expected, skipped_ok=None, repeats_o
     """Each expected slot id holds one outcome in the ledger and a run happened for exactly the ids that ran.
     No id ran twice unless `repeats_ok` (a clock that stepped back makes a night eligible again, once).
     `skipped_ok` pins the ids recorded late; None leaves them free."""
-    slots = loops.store.state()["slots"]
+    slots = by_day(loops)
     assert all(i in slots for i in expected), (sorted(slots), expected)
     assert max(collections.Counter(ran).values(), default=0) <= (2 if repeats_ok else 1), ran
     assert {i for i in ran if i in expected} == {i for i in expected if slots[i]["outcome"] == "ran"}, (ran, slots)
@@ -1320,11 +1338,6 @@ def seq_ahead_hours_then_back(loops, clock, slot, day):
     return [(slot - dt.timedelta(hours=1), to(clock, far)), (far + dt.timedelta(minutes=10), to(clock, slot - dt.timedelta(minutes=30)))], 3, None
 
 
-def seq_run_at_moved_later(loops, clock, slot, day):
-    # the night ran at the old time; its new time has not come, so it runs then as well
-    return [(slot + dt.timedelta(minutes=30), lambda: loops.options.update(run_at="23:00"))], 3, []
-
-
 def pause(nights):
     def seq(loops, clock, slot, day):
         ids = [(day + dt.timedelta(days=n)).isoformat() for n in range(nights + 1)]
@@ -1337,11 +1350,10 @@ SEQUENCES = {
     "stepped back an hour after the slot ran": seq_back,
     "ahead a day, then back": seq_ahead_a_day_then_back,
     "ahead hours, then back": seq_ahead_hours_then_back,
-    "run_at moved later after the night ran": seq_run_at_moved_later,
     "paused one night": pause(1),
     "paused four nights": pause(4),
 }
-REPEATS = {"stepped back an hour after the slot ran", "ahead a day, then back", "ahead hours, then back", "run_at moved later after the night ran"}
+REPEATS = {"stepped back an hour after the slot ran", "ahead a day, then back", "ahead hours, then back"}
 WINDOWS = [("UTC", "03:30", (2026, 9, 21)), ("America/Chicago", "02:30", (2026, 3, 8)), ("America/Chicago", "01:30", (2026, 11, 1))]
 
 
@@ -1377,7 +1389,7 @@ def test_a_state_from_before_the_ledger_neither_repeats_a_run_nor_reports_a_skip
     ran, _ = drive(loops, clock, start, local_instant(2026, 9, 23, 5), seed=False)
     state = loops.store.state()
     assert ran == ["2026-09-22", "2026-09-23"] and not kinds(loops)
-    assert state["slots"]["2026-09-21"]["outcome"] == "ran"
+    assert by_day(loops, state)["2026-09-21"]["outcome"] == "ran"
 
 
 class TrueClock:
@@ -1422,7 +1434,7 @@ def test_a_clock_that_was_off_silences_no_true_night(supervisor, tmp_path, zone,
             assert len(inside) == 1, (slot, inside, ran, at)
     # no outcome stays that a clock ahead wrote
     now = clock()
-    assert all(dt.datetime.fromisoformat(e["written"]) <= now for e in loops.store.state()["slots"].values())
+    assert all(dt.datetime.fromisoformat(e["written"]) <= now for e in by_day(loops).values())
 
 
 def test_an_outcome_written_under_a_clock_that_was_ahead_stands_for_no_slot(supervisor, tmp_path):
@@ -1431,7 +1443,7 @@ def test_an_outcome_written_under_a_clock_that_was_ahead_stands_for_no_slot(supe
     written = local_at(3, 30, day=25) + dt.timedelta(seconds=5)
     loops.store.save_state({**loops.store.state(), "slots": {"2026-09-25": {"outcome": "ran", "at": written.isoformat(), "written": written.isoformat()}}})
     loops.tick()  # the entry is from a reading later than now: no slot is settled by it
-    assert runs_made(loops) == 1 and loops.store.state()["slots"]["2026-09-25"]["written"] != written.isoformat()
+    assert runs_made(loops) == 1 and by_day(loops)["2026-09-25"]["written"] != written.isoformat()
     clock.at = local_at(3, 30, day=26) + dt.timedelta(minutes=1)
     loops.store.save_state({**loops.store.state(), "slots": {"2026-09-26": {"outcome": "ran", "at": written.isoformat(), "written": local_at(3, 30, day=26).isoformat()}}})
     loops.tick()  # written before now: it stands, nothing runs
@@ -1449,7 +1461,7 @@ def test_a_long_pause_is_one_line_and_pushes_no_record_out(supervisor, tmp_path,
     state = loops.store.state()
     lines = state["missed"]
     assert lines[0] == failed and [m["kind"] for m in lines] == ["failed", "late"] and lines[1]["count"] == nights
-    assert len(state["slots"]) == min(nights, srv.SLOTS_KEPT) + 1 or len(state["slots"]) == srv.SLOTS_KEPT
+    assert len(by_day(loops, state)) == min(nights, srv.SLOTS_KEPT) + 1 or len(by_day(loops, state)) == srv.SLOTS_KEPT
     loops.tick()
     assert len(loops.store.state()["missed"]) == 2
 
@@ -1462,7 +1474,7 @@ def test_a_crash_between_the_latest_and_the_history_write_is_repaired_once(super
     assert runs_made(loops) == 0 and loops.store.latest()
     again = srv.Loops(options(notify_target=""), str(tmp_path), api=checks.Api("test-token", base=supervisor), now=loops.now)
     again.tick()
-    assert runs_made(again) == 1 and not kinds(again) and again.store.state()["slots"]["2026-09-20"]["outcome"] == "ran"
+    assert runs_made(again) == 1 and not kinds(again) and by_day(again)["2026-09-20"]["outcome"] == "ran"
     again.store.add_history(again.store.latest())  # a repeated repair adds no second row
     assert runs_made(again) == 1
 
@@ -1483,7 +1495,7 @@ def test_a_summary_that_was_not_sent_is_recorded(supervisor, tmp_path, monkeypat
     monkeypatch.setattr(loops.api, "post_core", (lambda *a: (_ for _ in ()).throw(OSError("secret-token-xyz"))) if failure == "raise" else (lambda *a: 502))
     loops.tick()
     state = loops.store.state()
-    assert runs_made(loops) == 1 and state["slots"]["2026-09-20"]["outcome"] == "ran"
+    assert runs_made(loops) == 1 and by_day(loops, state)["2026-09-20"]["outcome"] == "ran"
     assert kinds(loops) == ["summary_lost"] and reason in state["missed"][0]["detail"] and "secret-token-xyz" not in state["missed"][0]["detail"]
 
 
@@ -1659,11 +1671,11 @@ def test_a_tick_while_core_does_not_answer_runs_settles_and_skips_nothing(superv
     clock.at = slot + dt.timedelta(minutes=back_after)
     loops.tick()
     state = loops.store.state()
-    assert state["slots"]["2026-11-10"]["outcome"] == "ran"
+    assert by_day(loops, state)["2026-11-10"]["outcome"] == "ran"
     if back_after <= 10:
-        assert runs_made(loops) == 1 and state["slots"]["2026-11-11"]["outcome"] == "ran" and not kinds(loops)
+        assert runs_made(loops) == 1 and by_day(loops, state)["2026-11-11"]["outcome"] == "ran" and not kinds(loops)
     else:
-        assert runs_made(loops) == 0 and state["slots"]["2026-11-11"]["outcome"] == "late" and kinds(loops) == ["late"]
+        assert runs_made(loops) == 0 and by_day(loops, state)["2026-11-11"]["outcome"] == "late" and kinds(loops) == ["late"]
         assert "the 2026-11-11 21:30 run was skipped" in state["missed"][0]["detail"]
     assert loops.schedule()["next"] == "2026-11-12T21:30:00-06:00"
 
@@ -1692,8 +1704,8 @@ def test_the_upgrade_from_the_live_state(supervisor, tmp_path, zone, name, deplo
     state = loops.store.state()
     seeded = dt.datetime.fromisoformat(last_run).astimezone(CHICAGO).date().isoformat()
     assert ran == first_runs and kinds(loops) == ["late"] * len(first_late)
-    assert state["slots"][seeded] == {"outcome": "ran", "at": last_run, "written": last_run}
-    assert sorted(i for i, e in state["slots"].items() if e["outcome"] == "late") == first_late
+    assert by_day(loops, state)[seeded] == {"outcome": "ran", "at": last_run, "written": last_run}
+    assert sorted(i for i, e in by_day(loops, state).items() if e["outcome"] == "late") == first_late
     # the nights after: each runs once, at 21:30 Chicago time
     ran, when = drive(loops, clock, clock.at, dt.datetime(2026, 11, 13, 23, 0, tzinfo=CHICAGO).astimezone(dt.UTC), seed=False)
     assert ran == [d for d in ("2026-11-11", "2026-11-12", "2026-11-13") if d not in (*first_runs, *first_late, seeded)]
@@ -1745,7 +1757,7 @@ def test_a_state_that_cannot_be_read_is_set_aside_and_no_night_is_lost(superviso
     clock.at = local_at(3, 30, day=20)
     loops.tick()
     state = loops.store.state()
-    assert runs_made(loops) == 2 and state["slots"]["2026-09-20"]["outcome"] == "ran" and kinds(loops) == ["unreadable"]
+    assert runs_made(loops) == 2 and by_day(loops, state)["2026-09-20"]["outcome"] == "ran" and kinds(loops) == ["unreadable"]
 
 
 def test_a_state_lost_while_the_run_record_stays_runs_nothing_in_the_day(supervisor, tmp_path):
@@ -1758,7 +1770,7 @@ def test_a_state_lost_while_the_run_record_stays_runs_nothing_in_the_day(supervi
     assert runs_made(loops) == 1 and kinds(loops) == ["unreadable"] and "missing" in loops.store.state()["missed"][0]["detail"]
     clock.at = local_at(3, 30, day=20)
     loops.tick()
-    assert runs_made(loops) == 2 and loops.store.state()["slots"]["2026-09-20"]["outcome"] == "ran"
+    assert runs_made(loops) == 2 and by_day(loops)["2026-09-20"]["outcome"] == "ran"
 
 
 def test_a_run_history_that_cannot_be_read_is_set_aside_and_the_night_runs(supervisor, tmp_path):
@@ -1769,7 +1781,7 @@ def test_a_run_history_that_cannot_be_read_is_set_aside_and_the_night_runs(super
     clock.at = local_at(3, 30, day=20)
     loops.tick()
     state = loops.store.state()
-    assert state["slots"]["2026-09-20"]["outcome"] == "ran" and "running" not in state
+    assert by_day(loops, state)["2026-09-20"]["outcome"] == "ran" and "running" not in state
     assert [h["ran_at"] for h in loops.store.history()] == [clock().isoformat(timespec="seconds")]
     assert kinds(loops) == ["unreadable"] and "history.json" in state["missed"][0]["detail"]
     assert len([p for p in tmp_path.iterdir() if p.name.startswith("history.json.unreadable-")]) == 1
@@ -1779,14 +1791,14 @@ def test_a_run_record_that_cannot_be_read_after_a_crash_is_recorded_and_the_next
     started = local_at(3, 30, day=19)
     clock = Clock(started + dt.timedelta(minutes=4))
     loops = scheduled(supervisor, tmp_path, clock, last_run=local_at(3, 30, day=18))
-    loops.store.save_state({**loops.store.state(), "running": {"started": started.isoformat(timespec="seconds"), "slot": "2026-09-19"}})
+    loops.store.save_state({**loops.store.state(), "running": {"started": started.isoformat(timespec="seconds"), "slot": key_of(loops, "2026-09-19")}})
     (tmp_path / "latest.json").write_bytes(b"")
     loops.tick()
     assert runs_made(loops) == 0 and "running" not in loops.store.state()
     assert sorted(kinds(loops)) == ["interrupted", "unreadable"]
     clock.at = local_at(3, 30, day=20)
     loops.tick()
-    assert runs_made(loops) == 1 and loops.store.state()["slots"]["2026-09-20"]["outcome"] == "ran"
+    assert runs_made(loops) == 1 and by_day(loops)["2026-09-20"]["outcome"] == "ran"
 
 
 def test_a_run_record_the_page_could_not_read_is_on_the_page_after_the_night_runs(supervisor, tmp_path):
@@ -1799,7 +1811,7 @@ def test_a_run_record_the_page_could_not_read_is_on_the_page_after_the_night_run
     clock.at = local_at(3, 30, day=20)
     loops.tick()  # the line written with the run's mark stays through the run's own commit
     state = loops.store.state()
-    assert state["slots"]["2026-09-20"]["outcome"] == "ran" and kinds(loops) == ["unreadable"] and "latest.json" in state["missed"][0]["detail"]
+    assert by_day(loops, state)["2026-09-20"]["outcome"] == "ran" and kinds(loops) == ["unreadable"] and "latest.json" in state["missed"][0]["detail"]
 
 
 def test_a_zone_change_while_running_moves_the_slot_and_the_days(supervisor, tmp_path, zone):
@@ -1826,7 +1838,8 @@ def test_a_zone_change_that_moves_the_slot_into_the_past_records_that_night_and_
     # at 13:00 Chicago it is already the 17th in Tokyo: the 16th's 21:30 there has passed
     ran, at = drive(loops, clock, start, until, [(start + dt.timedelta(hours=1), lambda: zone("Asia/Tokyo"))])
     assert ran == ["2026-11-17", "2026-11-18"] and [t.astimezone(tokyo).strftime("%H:%M") for t in at] == ["21:30", "21:30"]
-    assert kinds(loops) == ["late"] and loops.store.state()["slots"]["2026-11-16"]["outcome"] == "late"
+    # Tokyo's 16th, past when the zone changed, came 18.5 hours after the last run: covered by it, not skipped
+    assert kinds(loops) == ["covered"] and by_day(loops)["2026-11-16"]["outcome"] == "covered"
 
 
 def test_core_not_answering_at_the_slot_does_not_cost_a_night_once_the_zone_is_known(supervisor, tmp_path, zone, monkeypatch):
@@ -1962,7 +1975,7 @@ def test_another_loops_record_that_cannot_be_read_is_a_warning_every_night_and_s
     # connected since the 18th, so the 19th is a complete day the action record reads
     (tmp_path / "gaps.jsonl").write_text(json.dumps({"from": "2026-09-17T00:00:00+00:00", "to": "2026-09-18T00:00:00+00:00", "reason": "start"}) + "\n")
     loops.tick()
-    assert loops.store.state()["slots"]["2026-09-20"]["outcome"] == "ran"
+    assert by_day(loops)["2026-09-20"]["outcome"] == "ran"
     assert any(f["severity"] == "warn" and f["title"].startswith(title) for f in loops.store.latest()["findings"])
 
 
@@ -1974,7 +1987,7 @@ def runs_spied(loops: srv.Loops) -> list[str | None]:
     real = loops._run
 
     def spy(slot_id=None):
-        made.append(slot_id)
+        made.append(day_of(loops, slot_id))
         return real(slot_id)
 
     loops._run = spy
@@ -2017,7 +2030,7 @@ def test_a_store_that_never_existed_is_a_new_install_and_runs_at_start(superviso
 
 
 @pytest.mark.parametrize(("before", "change_at"), [("Asia/Tokyo", (2026, 11, 16, 13)), ("UTC", (2026, 11, 16, 22))], ids=["Tokyo to Chicago", "UTC corrected to Chicago"])
-def test_a_westward_zone_change_runs_the_night_it_moved_later(supervisor, tmp_path, zone, before, change_at):
+def test_a_westward_zone_change_covers_the_night_it_moved_later_and_runs_the_next(supervisor, tmp_path, zone, before, change_at):
     zone(before)
     start = dt.datetime(2026, 11, 16, 0, 0, tzinfo=dt.UTC)
     change = dt.datetime(*change_at, tzinfo=dt.UTC)
@@ -2027,10 +2040,10 @@ def test_a_westward_zone_change_runs_the_night_it_moved_later(supervisor, tmp_pa
     _ran, at = drive(loops, clock, start, until, [(change, lambda: zone("America/Chicago"))])
     before_change = [t for t in at if t < change]
     assert len(before_change) == 1 and before_change[0].astimezone(ZoneInfo(before)).strftime("%d %H:%M") == "16 21:30"
-    # every night of the new zone after the change runs: none is taken as already run
+    # Chicago's 16th comes within COVER_SPAN of that run: covered, on the page, not run twice; the 17th runs
     after = [t.astimezone(CHICAGO).strftime("%Y-%m-%d %H:%M") for t in at if t >= change]
-    assert after == ["2026-11-16 21:30", "2026-11-17 21:30"], after
-    assert not kinds(loops)
+    assert after == ["2026-11-17 21:30"], after
+    assert kinds(loops) == ["covered"]
 
 
 def test_a_notice_about_a_file_set_aside_survives_a_restart_on_a_quiet_day(supervisor, tmp_path):
@@ -2075,7 +2088,7 @@ def test_store_writes_reach_the_disk_before_they_replace_the_old_file(tmp_path, 
     assert events == [("fsync", "file"), ("replace", "state.json"), ("fsync", "dir")]
 
 
-def test_a_run_at_moved_later_after_the_night_ran_runs_the_night_at_its_new_time(supervisor, tmp_path):
+def test_a_run_at_moved_later_after_the_night_ran_covers_the_night_at_its_new_time(supervisor, tmp_path):
     clock = Clock(local_at(3, 30, day=20))
     loops = scheduled(supervisor, tmp_path, clock, last_run=local_at(3, 30, day=19))
     loops.tick()
@@ -2084,7 +2097,9 @@ def test_a_run_at_moved_later_after_the_night_ran_runs_the_night_at_its_new_time
     for at in (local_at(10, 0, day=20), local_at(10, 1, day=20), local_at(23, 0, day=20), local_at(23, 30, day=20), local_at(9, 0, day=21), local_at(23, 0, day=21)):
         clock.at = at
         loops.tick()
-    assert made == ["2026-09-20", "2026-09-21"] and not kinds(loops)
+    # the 20th's 23:00 is within COVER_SPAN of its 03:30 run: covered; the 21st's runs. The 19th's 23:00 came before
+    # the change, when it was no slot, and is not judged
+    assert made == ["2026-09-21"] and kinds(loops) == ["covered"]
 
 
 def test_a_slot_moved_later_does_not_judge_the_past_nights_again(supervisor, tmp_path):
@@ -2094,17 +2109,17 @@ def test_a_slot_moved_later_does_not_judge_the_past_nights_again(supervisor, tmp
         clock.at = at
         loops.tick()
     assert kinds(loops) == ["late"]  # the 18th
+    before = dict(loops.store.state()["slots"])
     loops.options["run_at"] = "23:00"
     made = runs_spied(loops)
     for at in (local_at(4, 0, day=20), local_at(4, 1, day=20), local_at(12, 0, day=20)):
         clock.at = at
         loops.tick()
-    # the 17th to the 19th were judged under the old time; only the 20th, whose new time is to come, is open
-    assert made == [] and kinds(loops) == ["late"]
-    assert sorted(loops.store.state()["slots"]) == ["2026-09-16", "2026-09-17", "2026-09-18", "2026-09-19"]
+    # the nights judged under the old time keep their outcomes, and none is judged again under the new one
+    assert made == [] and kinds(loops) == ["late"] and loops.store.state()["slots"] == before
 
 
-def test_a_westward_zone_change_while_down_through_the_new_slot_records_the_night_skipped(supervisor, tmp_path, zone):
+def test_a_westward_zone_change_while_down_through_the_new_slot_covers_the_night(supervisor, tmp_path, zone):
     zone("Asia/Tokyo")
     clock = Clock(dt.datetime(2026, 11, 16, 21, 30, tzinfo=ZoneInfo("Asia/Tokyo")))
     loops = scheduled(supervisor, tmp_path, clock, run_at="21:30", last_run=clock() - dt.timedelta(days=1))
@@ -2114,8 +2129,8 @@ def test_a_westward_zone_change_while_down_through_the_new_slot_records_the_nigh
     zone("America/Chicago")
     clock.at = dt.datetime(2026, 11, 16, 23, 0, tzinfo=CHICAGO)  # down from the change until after Chicago's 21:30
     loops.tick()
-    # the night of the 16th in Chicago did not run; Tokyo's run of that date does not stand in for it
-    assert made == ["2026-11-16"] and kinds(loops) == ["late"]
+    # Chicago's 16th came 15 hours after Tokyo's run of that date: covered by it, whenever the change was seen
+    assert made == ["2026-11-16"] and kinds(loops) == ["covered"]
 
 
 def test_a_store_rebuilt_from_the_run_history_records_the_nights_since_its_last_run(supervisor, tmp_path):
@@ -2167,3 +2182,225 @@ def test_a_collector_that_reconnects_counts_its_next_failure_from_that_failure(t
     c.run(stop, lambda: next(sockets, Down()), clock)
     assert connected == [(None, None)]  # connected: nothing is failing
     assert c.failing_since == dropped[0].isoformat(timespec="seconds") and c.error == "OSError: Core restarting"
+
+
+# ------------------------------------------------------------------ round three: one rule for moved slots, the loss boundary, the collector read once
+
+
+@pytest.mark.parametrize("change_at", [(3, 35), (12, 0)], ids=["at 03:35", "at noon"])
+def test_a_zone_corrected_from_utc_gives_the_same_outcome_whenever_it_is_saved(supervisor, tmp_path, zone, change_at):
+    zone("UTC")
+    start = dt.datetime(2026, 11, 16, 0, 0, tzinfo=dt.UTC)
+    clock = Clock(start)
+    loops = scheduled(supervisor, tmp_path, clock)
+    change = dt.datetime(2026, 11, 16, *change_at, tzinfo=CHICAGO).astimezone(dt.UTC)
+    until = dt.datetime(2026, 11, 17, 12, 0, tzinfo=CHICAGO).astimezone(dt.UTC)
+    _ran, at = drive(loops, clock, start, until, [(change, lambda: zone("America/Chicago"))])
+    # the 03:30 UTC run covers Chicago's 03:30 of that day, six hours later: never late, never run twice
+    assert [t.isoformat() for t in at] == ["2026-11-16T03:30:00+00:00", "2026-11-17T09:30:00+00:00"], at
+    assert kinds(loops) == ["covered"]
+
+
+def test_a_store_lost_at_a_restart_before_the_slot_runs_the_slot_when_core_answers_late(supervisor, tmp_path, zone, monkeypatch):
+    zone("America/Chicago")
+    clock = Clock(local_at(3, 30, day=18))
+    loops = scheduled(supervisor, tmp_path, clock, last_run=local_at(3, 30, day=17))
+    loops.tick()
+    for name in ("state.json", "latest.json", "history.json"):
+        (tmp_path / name).unlink()  # the findings stay: the add-on has run here
+    restart, answers = local_at(3, 20, day=19), local_at(3, 33, day=19)
+    monkeypatch.setitem(SUPERVISOR, "/core/api/config", None)  # Core restarting with the host
+    clock.at = restart
+    again = scheduled(supervisor, tmp_path, clock)
+    made = runs_spied(again)
+    again.tick()
+    clock.at = answers
+    zone("America/Chicago")  # Core answers inside the 03:30 slot's window
+    again.tick()
+    # the loss was found at 03:20, so the slot settled as unknown is the 18th's; the 19th runs
+    assert made == ["2026-09-19"], (made, kinds(again))
+
+
+def test_a_reconnect_between_reads_of_the_collector_does_not_fail_the_nightly(tmp_path):
+    class Racing(srv.col.Collector):
+        """failing_since cleared by a reconnect on the run loop's thread just after its first read."""
+
+        reads = 0
+
+        @property
+        def failing_since(self):
+            self.reads += 1
+            return self._since if self.reads == 1 else None
+
+        @failing_since.setter
+        def failing_since(self, value):
+            self._since = value
+
+    clock = Clock(NOW)
+    loops = srv.Loops(options(), str(tmp_path), api=ZoneOnly(), now=clock)
+    loops._collector = Racing(str(tmp_path), CHICAGO)
+    loops._collector.error, loops._collector.failing_since = "ConnectionRefusedError: refused", (NOW - dt.timedelta(hours=1)).isoformat()
+    out = loops.loop4(clock())
+    assert [f["severity"] for f in out] == ["warn", "info"] and out[0]["title"].endswith("ConnectionRefusedError: refused")
+
+
+# A property test of the scheduler: random ticks, zone and run_at changes, restarts, store losses, Core outages and
+# clock steps. Runs are recorded by a stand-in for the nightly that commits the way the real run does.
+
+ZONES = ["UTC", "America/Chicago", "Asia/Tokyo", "America/Los_Angeles", "Europe/London"]
+RUN_ATS = ["03:30", "23:00", "01:30", "21:30", "05:00"]
+STEP = st.one_of(
+    st.tuples(st.just("wait"), st.integers(1, 30 * 60)),
+    st.tuples(st.just("to_slot"), st.integers(0, 15)),
+    st.tuples(st.just("zone"), st.sampled_from(ZONES)),
+    st.tuples(st.just("run_at"), st.sampled_from(RUN_ATS)),
+    st.tuples(st.just("restart"), st.just(0)),
+    st.tuples(st.just("lose"), st.sampled_from(["state", "state and latest", "all three"])),
+    st.tuples(st.just("outage"), st.booleans()),
+    st.tuples(st.just("clock_step"), st.integers(-6 * 60, 6 * 60)),
+)
+
+
+def slot_instant(loops: srv.Loops, key: str) -> dt.datetime:
+    return loops.slot_at(dt.date.fromisoformat(key)) if len(key) == 10 else dt.datetime.fromisoformat(key)
+
+
+class Core:
+    def __init__(self):
+        self.zone, self.down = "America/Chicago", False
+
+    def core(self, path):
+        if self.down:
+            raise OSError("Core restarting")
+        return {"time_zone": self.zone}
+
+
+class World:
+    """The add-on's process, its clock and the record of what it did, against the true time."""
+
+    def __init__(self, data_dir: str, installed: bool):
+        self.dir, self.core = data_dir, Core()
+        self.true = dt.datetime(2026, 11, 1, 0, 0, tzinfo=dt.UTC)
+        self.offset = dt.timedelta(0)
+        self.clock = Clock(self.true)
+        self.run_at = "03:30"
+        self.events: list[tuple] = []  # ("run", true, clock, slot, fresh), ("settle", key, outcome), ("back",), ("lost", all)
+        self.ever_ran = installed
+        if installed:  # the night before ran under 0.15.0's ledger, kept by local date
+            last = "2026-10-31T08:30:00+00:00"
+            store = srv.Store(data_dir, now=self.clock)
+            store.save_run({"ran_at": last, "findings": [], "counts": {}, "overrides": 0, "seconds": 0})
+            store.save_state({"last_run": last, "slots": {"2026-10-31": {"outcome": "ran", "at": last, "written": last}}})
+        self.start()
+
+    def start(self):
+        self.loops = srv.Loops(options(notify_target="", run_at=self.run_at), self.dir, api=self.core, now=self.clock)
+        real_settle = self.loops.settle
+
+        def settle(state, slot_id, outcome, at, **extra):
+            # the ledger's own key: a slot's UTC instant (0.15.0 and c316857 keyed it by local date)
+            key = self.loops.slot_key(self.loops.slot_of(slot_id)) if hasattr(self.loops, "slot_key") else slot_id
+            if key not in state["slots"]:
+                self.events.append(("settle", key, outcome))
+            return real_settle(state, slot_id, outcome, at, **extra)
+
+        def run(slot_id=None):
+            now = self.clock()
+            self.events.append(("run", self.true, now, slot_id and slot_instant(self.loops, slot_id), not self.ever_ran))
+            self.ever_ran = True
+            state = self.loops.ledgered(self.loops.store.state(), now)
+            state["last_run"] = now.isoformat(timespec="seconds")
+            state.pop("lost_at", None)
+            state.pop("last_run_unknown", None)
+            if slot_id:
+                self.loops.settle(state, slot_id, "ran", state["last_run"])
+            self.loops.store.save_run({"ran_at": state["last_run"], "findings": [], "counts": {}, "overrides": 0, "seconds": 0})
+            self.loops.store.save_state(state)
+
+        self.loops.settle, self.loops._run = settle, run
+
+    def advance(self, by: dt.timedelta):
+        self.true += by
+        self.clock.at = self.true + self.offset
+
+    def tick(self):
+        self.loops.tick()
+
+    def step(self, kind, arg):
+        if kind == "wait":
+            self.advance(dt.timedelta(minutes=arg))
+        elif kind == "to_slot" and self.loops._tz is not None:
+            self.advance(max(dt.timedelta(0), self.loops.next_slot(self.clock()) - self.clock()) + dt.timedelta(minutes=arg))
+        elif kind == "zone":
+            self.core.zone = arg
+        elif kind == "run_at":
+            self.run_at = self.loops.options["run_at"] = arg
+        elif kind == "restart":
+            self.start()
+        elif kind == "lose":
+            names = {"state": ["state.json"], "state and latest": ["state.json", "latest.json"], "all three": ["state.json", "latest.json", "history.json"]}[arg]
+            for name in names:
+                if os.path.exists(os.path.join(self.dir, name)):
+                    os.remove(os.path.join(self.dir, name))
+            self.events.append(("lost", arg == "all three"))
+        elif kind == "outage":
+            self.core.down = arg
+        elif kind == "clock_step":
+            self.offset += dt.timedelta(minutes=arg)
+            self.clock.at = self.true + self.offset
+            if arg < 0:
+                self.events.append(("back",))
+        self.tick()
+
+
+def check_world(w: World) -> None:
+    runs = [e for e in w.events if e[0] == "run"]
+    # no run starts outside a slot's window, but a never-existed store's first run
+    for _, _true, clock_at, slot, fresh in runs:
+        assert fresh or (slot is not None and dt.timedelta(0) <= clock_at - slot <= srv.SLOT_GRACE), (clock_at, slot)
+    # no two nightly runs within COVER_SPAN on the add-on's clock, unless it stepped back or every run time was lost between
+    for i, a in enumerate(w.events):
+        if a[0] != "run":
+            continue
+        for b in w.events[i + 1 :]:
+            if b[0] == "back" or (b[0] == "lost" and b[1]):
+                break
+            if b[0] == "run":
+                assert b[2] - a[2] >= srv.COVER_SPAN, (a, b)
+    # every slot gets one outcome: none settled twice while the ledger stood, and each slot judged has one
+    seen: dict = {}
+    for e in w.events:
+        if e[0] in ("back", "lost"):
+            seen = {}
+        elif e[0] == "settle":
+            assert e[1] not in seen, (e, seen.get(e[1]))
+            seen[e[1]] = e[2]
+
+
+@settings(max_examples=150, deadline=None, database=None, suppress_health_check=[HealthCheck.too_slow])
+@given(installed=st.booleans(), steps=st.lists(STEP, min_size=1, max_size=40))
+def test_the_scheduler_gives_every_slot_one_outcome_and_never_runs_twice_in_the_span(installed, steps):
+    with tempfile.TemporaryDirectory() as d:
+        w = World(d, installed)
+        for kind, arg in steps:
+            w.step(kind, arg)
+        # the add-on stays up with Core answering until the last slot judged is past its grace
+        w.core.down = False
+        w.step("wait", 30)
+        check_world(w)
+        slots = w.loops.store.state().get("slots", {})
+        latest = w.loops.latest_slot(w.clock())
+        assert any(slot_instant(w.loops, k) >= latest for k in slots), (latest, sorted(slots))
+
+
+def test_a_run_at_moved_earlier_after_the_night_ran_judges_nothing_until_its_next_time(supervisor, tmp_path):
+    clock = Clock(local_at(3, 30, day=20))
+    loops = scheduled(supervisor, tmp_path, clock, last_run=local_at(3, 30, day=19))
+    loops.tick()
+    loops.options["run_at"] = "01:00"
+    made = runs_spied(loops)
+    for at in (local_at(10, 0, day=20), local_at(10, 1, day=20), local_at(1, 0, day=21)):
+        clock.at = at
+        loops.tick()
+    # the 20th's 01:00 came before the change, when it was no slot: not judged; the 21st's runs, 21.5 hours on
+    assert made == ["2026-09-21"] and not kinds(loops)

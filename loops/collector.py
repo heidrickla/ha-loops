@@ -79,9 +79,11 @@ class Collector:
             os.makedirs(os.path.join(data_dir, sub), exist_ok=True)
         self.lock = threading.Lock()
         self.connected_since: str | None = None
-        # The collector's health: why it is not recording now, and since when; both clear when it connects.
+        # The collector's health: why it is not recording now, and since when; both clear when it connects. The
+        # run loop writes them and the nightly run reads them, so both go through _health.
         self.error: str | None = None
         self.failing_since: str | None = None
+        self._health = threading.Lock()
 
     def _day(self, at: dt.datetime) -> str:
         return at.astimezone(self.tz).date().isoformat()
@@ -149,9 +151,15 @@ class Collector:
 
     def failed(self, reason: str, at: dt.datetime) -> None:
         """Not recording: the current cause, and the first failure since the collector was last connected."""
-        self.error = reason
-        if self.failing_since is None:
-            self.failing_since = at.isoformat(timespec="seconds")
+        with self._health:
+            self.connected_since, self.error = None, reason
+            if self.failing_since is None:
+                self.failing_since = at.isoformat(timespec="seconds")
+
+    def health(self) -> tuple[str | None, str | None, str | None]:
+        """Connected since, the current error and failing since, read together."""
+        with self._health:
+            return self.connected_since, self.error, self.failing_since
 
     def run(self, stop: threading.Event, connect, now=lambda: dt.datetime.now(dt.UTC)) -> None:
         """Subscribe and record until stopped; reconnect with backoff, writing each gap. The gap of a
@@ -164,8 +172,9 @@ class Collector:
                     sub = ws.subscribe("state_changed")
                     up = now()
                     self.gap(down_since, up.isoformat(timespec="seconds"), reason)
-                    self.connected_since, backoff, beat = up.isoformat(timespec="seconds"), 5, up
-                    self.error = self.failing_since = None
+                    backoff, beat = 5, up
+                    with self._health:
+                        self.connected_since, self.error, self.failing_since = up.isoformat(timespec="seconds"), None, None
                     self.alive(up)
                     for event in ws.events(sub):
                         self.record(event)
@@ -181,7 +190,9 @@ class Collector:
                 reason = f"{type(err).__name__}: {err}"[:200]
                 LOG.warning("collector disconnected: %s", reason)
                 self.failed(reason, now())
-            down_since, self.connected_since = self.last_alive() or now().isoformat(timespec="seconds"), None
+            down_since = self.last_alive() or now().isoformat(timespec="seconds")
+            with self._health:
+                self.connected_since = None
             if stop.wait(backoff):
                 break
             backoff = min(backoff * 2, 300)

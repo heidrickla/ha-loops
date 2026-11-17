@@ -56,6 +56,11 @@ STORE_NOTICES = "store_notices.jsonl"
 SWEEP_JOURNAL = "backup_sweep.jsonl"
 # The scheduler looks at the clock this often, far inside SLOT_GRACE, so no slot waits on a long sleep.
 TICK_SECONDS = 30
+# A slot with a nightly run started this close to it is covered, not run: a zone or `run_at` change never runs the
+# nightly twice in this span. Consecutive slots are 23 to 25 hours apart, so a nightly on time never covers the next.
+COVER_SPAN = dt.timedelta(hours=20)
+# The outcomes of a nightly run that started; each covers the slots within COVER_SPAN of it.
+RUN_OUTCOMES = ("ran", "failed", "interrupted")
 # How many slot outcomes the ledger keeps, and how many missed nights and unfinished runs the page lists.
 SLOTS_KEPT = 60
 # A manual-action collector not connected this long is a warning in the nightly run; a Core restart is shorter.
@@ -99,20 +104,20 @@ def state_shape(doc) -> None:
         raise TypeError("not an object")
     if doc.get("last_run") is not None:
         _aware(doc["last_run"])
-    if not isinstance(doc.get("last_run_unknown", False), bool):
-        raise TypeError("last_run_unknown is not a flag")
+    if doc.get("lost_at") is not None:
+        _aware(doc["lost_at"])
     slots = doc.get("slots")
     if slots is not None:
         if not isinstance(slots, dict):
             raise TypeError("the ledger is not an object")
-        for day, entry in slots.items():
-            dt.date.fromisoformat(day)
+        for key, entry in slots.items():
+            # a slot's UTC instant; 0.15.0 keyed it by its local date
+            dt.date.fromisoformat(key) if len(key) == 10 else _aware(key)
             if not isinstance(entry, dict) or not isinstance(entry.get("outcome"), str):
-                raise TypeError(f"the ledger entry {day} is not an outcome")
+                raise TypeError(f"the ledger entry {key} is not an outcome")
             _aware(entry["at"])
-            for key in ("written", "slot"):
-                if entry.get(key) is not None:
-                    _aware(entry[key])
+            if entry.get("written") is not None:
+                _aware(entry["written"])
     running = doc.get("running")
     if running is not None and not (isinstance(running, dict) and isinstance(running.get("started"), str)):
         raise TypeError("running mark without its start")
@@ -264,8 +269,8 @@ class Store:
             if not existed:
                 self.notice("state.json was missing though the add-on has run here; the schedule starts again from the last run it can read")
             last = self.last_run()
-            # with no readable time the latest slot is taken as settled: the next slot runs, nothing before it
-            return self.save_state({"last_run": last} if last else {"last_run_unknown": True})
+            # with no readable time the slot before the loss was found is taken as settled: every later slot is judged
+            return self.save_state({"last_run": last} if last else {"lost_at": self.now().astimezone(dt.UTC).isoformat(timespec="seconds")})
 
     def save_state(self, state: dict) -> dict:
         """Write the state with the notices not yet carried; return what was written."""
@@ -416,10 +421,10 @@ class Loops:
         except Exception as err:
             return [checks.finding("manual_actions", "warn", f"action record unreadable: {type(err).__name__}: {err}")]
         out = []
-        c = self.collector
-        if c.error and not c.connected_since and c.failing_since and now - dt.datetime.fromisoformat(c.failing_since) >= COLLECTOR_DOWN_WARN:
-            # the collector's own state: the current cause, since it last lost its connection
-            out.append(checks.finding("manual_actions", "warn", f"manual-action collector not recording since {c.failing_since}: {c.error}"))
+        # the collector's own state, read once: its run loop changes it from another thread
+        connected, error, failing = self.collector.health()
+        if error and not connected and failing and now - dt.datetime.fromisoformat(failing) >= COLLECTOR_DOWN_WARN:
+            out.append(checks.finding("manual_actions", "warn", f"manual-action collector not recording since {failing}: {error}"))
         title = f"manual actions: {s['complete_days']} complete days of {s['needed_days']}, {s['supported']} actions"
         if "hour_bucket" in s:
             hb = s["hour_bucket"]
@@ -489,53 +494,41 @@ class Loops:
             self.lock.release()
 
     def ledgered(self, state: dict, now: dt.datetime) -> dict:
-        """The state with its slot ledger, as `now` can trust it. An entry carries the clock reading it was
-        written under (`written`); one written after `now` came from a clock that was ahead, so it stands for
-        no slot and is dropped. A state from before the ledger (0.14) has every slot up to its `last_run`
-        settled as ran, recorded nowhere, so an upgrade neither repeats a run nor reports a skip; one rebuilt with
-        its last run unreadable has the latest slot settled as unknown, so the next slot runs and nothing before it.
-        An entry is keyed by its local date and records where its slot was placed; `replaced` judges an entry whose
-        slot a zone or `run_at` change moved."""
+        """The state with its slot ledger, as `now` can trust it. Each slot is keyed by its UTC instant. An entry carries
+        the clock reading it was written under (`written`); one written after `now` came from a clock that was ahead, so
+        it stands for no slot and is dropped. A state from before the ledger (0.14) has the slot of its `last_run`
+        settled as ran; a 0.15.0 ledger, keyed by local date, takes each date's slot in the zone and `run_at` now. A
+        state rebuilt with no readable run time has the latest slot at the time the loss was found (`lost_at`) settled
+        as unknown, so every slot after it is judged and nothing before it."""
         slots = state.get("slots")
         if slots is None:
             slots = {}
             if state.get("last_run"):
-                last = dt.datetime.fromisoformat(state["last_run"])
-                slots[self.latest_slot(last).date().isoformat()] = {"outcome": "ran", "at": state["last_run"], "written": state["last_run"]}
-            elif state.get("last_run_unknown"):
-                # the add-on ran before and when is lost: the latest slot counts as settled, so the next one runs
-                stamp = now.isoformat(timespec="seconds")
-                slots[self.latest_slot(now).date().isoformat()] = {"outcome": "unknown", "at": stamp, "written": stamp}
-        trusted = {i: e for i, e in slots.items() if _aware(e.get("written") or e["at"]) <= now}
-        newest = max((_aware(e.get("written") or e["at"]) for e in trusted.values()), default=None)
-        kept = {i: e for i, e in ((i, self.replaced(i, e, newest)) for i, e in trusted.items()) if e is not None}
+                slots[self.slot_key(self.latest_slot(_aware(state["last_run"])))] = {"outcome": "ran", "at": state["last_run"], "written": state["last_run"]}
+            elif state.get("lost_at"):
+                slots[self.slot_key(self.latest_slot(_aware(state["lost_at"])))] = {"outcome": "unknown", "at": state["lost_at"], "written": state["lost_at"]}
+        kept: dict[str, dict] = {}
+        for key, entry in sorted(slots.items()):
+            if _aware(entry.get("written") or entry["at"]) <= now:
+                kept.setdefault(self.slot_key(self.slot_of(key)), entry)
         return {**state, "slots": kept}
 
-    def placed(self, day: str) -> str:
-        """Where the slot of `day` falls now, as a UTC instant: each outcome records it, so a zone or `run_at` change shows."""
-        return self.slot_at(dt.date.fromisoformat(day)).astimezone(dt.UTC).isoformat(timespec="seconds")
+    def slot_key(self, slot: dt.datetime) -> str:
+        return slot.astimezone(dt.UTC).isoformat(timespec="seconds")
 
-    def replaced(self, day: str, entry: dict, newest: dt.datetime | None) -> dict | None:
-        """The outcome for `day` after a zone or `run_at` change may have moved its slot. It stands where the slot was not
-        moved, or where the scheduler judged the ledger at or after the slot's new time (`newest`, the latest outcome
-        written), and then takes the new place so it is judged once. Otherwise it was written for an instant the night
-        no longer has and is dropped: the night runs at its new time, or is recorded as skipped when that has passed.
-        An outcome from before 0.15.1 records no place and stands."""
-        if entry.get("slot") is None or self._tz is None:
-            return entry
-        place = self.placed(day)
-        if entry["slot"] == place:
-            return entry
-        if newest is not None and newest >= _aware(place) - SLOT_GRACE:
-            return {**entry, "slot": place}
-        return None
+    def slot_of(self, key: str) -> dt.datetime:
+        """The slot a ledger key names: a UTC instant, or a local date as 0.15.0 wrote it, placed in the zone now."""
+        if len(key) == 10:
+            return self.slot_at(dt.date.fromisoformat(key))
+        return _aware(key)
 
-    def settle(self, state: dict, slot_id: str, outcome: str, at: str) -> None:
-        """Write a slot's outcome, once: ran, late, failed or interrupted, and never changed while it stands.
-        The caller saves the state."""
+    def settle(self, state: dict, slot_id: str, outcome: str, at: str, **extra) -> None:
+        """Write a slot's outcome, once: ran, covered, late, failed, interrupted or unknown, never changed while it
+        stands. The caller saves the state."""
         slots = state["slots"]
-        if slot_id not in slots:
-            slots[slot_id] = {"outcome": outcome, "at": at, "written": self.now().isoformat(timespec="seconds"), "slot": self.placed(slot_id)}
+        key = self.slot_key(self.slot_of(slot_id))
+        if key not in slots:
+            slots[key] = {"outcome": outcome, "at": at, "written": self.now().isoformat(timespec="seconds"), **extra}
             for old in sorted(slots)[:-SLOTS_KEPT]:
                 del slots[old]
 
@@ -615,7 +608,7 @@ class Loops:
             "optional": optional,
         }
         new_state["last_run"] = run["ran_at"]
-        new_state.pop("last_run_unknown", None)
+        new_state.pop("lost_at", None)
         if slot_id:
             self.settle(new_state, slot_id, "ran", run["ran_at"])
         # The record first; the state write settles the slot and clears the mark, so it is the one commit point.
@@ -679,26 +672,35 @@ class Loops:
         slot = self.slot_at(day)
         return slot if slot > now else self.slot_at(day + dt.timedelta(days=1))
 
-    def unsettled(self, now: dt.datetime, state: dict) -> list[tuple[dt.date, dt.date]]:
-        """The runs of consecutive slots, up to the latest, that have no outcome, oldest first. They lie between
-        the ledger's entries and after its newest, so a pause of any length is counted, not only the part the
-        ledger can hold; with no entry only the latest slot is judged. An entry ahead of the latest slot
-        matches no slot yet. A slot's id is its local date."""
-        latest = self.latest_slot(now).date()
-        held = sorted(d for d in map(dt.date.fromisoformat, state["slots"]) if d <= latest)
-        if not held:
-            return [(latest, latest)]
-        one = dt.timedelta(days=1)
-        return [(a + one, b - one) for a, b in zip(held, [*held[1:], latest + one], strict=True) if b - a > one]
+    def due(self, now: dt.datetime, state: dict) -> list[dt.datetime]:
+        """The slots that have come since the newest one the ledger holds, oldest first, up to the latest, so a pause of
+        any length is counted; with an empty ledger, the latest. A slot a zone or `run_at` change placed before one
+        already judged came under the old setting, when it was no slot, and is not judged."""
+        latest = self.latest_slot(now)
+        if not state["slots"]:
+            return [latest]
+        newest = max(self.slot_of(k) for k in state["slots"])
+        out = []
+        day = newest.astimezone(self.tz()).date()
+        while (slot := self.slot_at(day)) <= latest:
+            if slot > newest:
+                out.append(slot)
+            day += dt.timedelta(days=1)
+        return out
 
-    def skip(self, state: dict, first: dt.date, last: dt.date, now: dt.datetime) -> None:
+    def covering(self, state: dict, slot: dt.datetime) -> dt.datetime | None:
+        """The nightly run, started or finished, within COVER_SPAN of `slot`: the nightly ran already, so the slot is not
+        run again, whatever moved it there (a zone or `run_at` change)."""
+        near = [_aware(e["at"]) for e in state["slots"].values() if e["outcome"] in RUN_OUTCOMES and abs(_aware(e["at"]) - slot) < COVER_SPAN]
+        return max(near) if near else None
+
+    def skip(self, state: dict, slots: list[dt.datetime], now: dt.datetime) -> None:
         """Record consecutive skipped slots: each in the ledger (the newest SLOTS_KEPT can be held), the run
         of them as one line, so a long pause is one line and pushes no other record out."""
-        count = (last - first).days + 1
-        first_slot, last_slot = self.slot_at(first), self.slot_at(last)
-        for n in range(min(count, SLOTS_KEPT)):
-            day = last - dt.timedelta(days=n)
-            self.settle(state, day.isoformat(), "late", self.slot_at(day).isoformat(timespec="seconds"))
+        count = len(slots)
+        first_slot, last_slot = slots[0], slots[-1]
+        for slot in slots[-SLOTS_KEPT:]:
+            self.settle(state, self.slot_key(slot), "late", slot.isoformat(timespec="seconds"))
         over = f"over the {SLOT_GRACE.seconds // 60} minute limit; next run {self.next_slot(now):%Y-%m-%d %H:%M}"
         if count == 1:
             detail = f"the {first_slot:%Y-%m-%d %H:%M} run was skipped: this check came {int((now - first_slot).total_seconds() // 60)} minutes after it, {over}"
@@ -707,17 +709,29 @@ class Loops:
         LOG.warning(detail)
         self.note(state, "late", first_slot.isoformat(timespec="seconds"), detail, to=last_slot.isoformat(timespec="seconds"), count=count)
 
+    def cover(self, state: dict, slot: dt.datetime, by: dt.datetime) -> None:
+        """Record a slot the nightly run at `by` covered: it is not run, and the page says so."""
+        at = slot.isoformat(timespec="seconds")
+        by_local = by.astimezone(self.tz())
+        self.settle(state, self.slot_key(slot), "covered", at, by=by_local.isoformat(timespec="seconds"))
+        hours = round(abs((slot - by).total_seconds()) / 3600, 1)
+        detail = f"the {slot:%Y-%m-%d %H:%M} run was covered by the run at {by_local:%Y-%m-%d %H:%M}, {hours} hours from it, inside {int(COVER_SPAN.total_seconds() // 3600)} hours"
+        LOG.info(detail)
+        self.note(state, "covered", at, detail, by=by_local.isoformat(timespec="seconds"))
+
     def tick(self) -> None:
-        """Judge every slot that has come, once; the scheduler calls it every TICK_SECONDS. The latest runs within
-        SLOT_GRACE of its time, and every other slot without an outcome is recorded as skipped, so each slot ends
-        once whatever the clock or the process did. A busy lock, or Core not answering with Home Assistant's zone,
-        leaves all of it for a later tick: nothing is run, settled or written until a slot can be placed."""
+        """Judge every slot that has come, once; the scheduler calls it every TICK_SECONDS. Each slot gets one outcome:
+        covered when a nightly run started within COVER_SPAN of it, else the latest runs within SLOT_GRACE of its time,
+        and every other slot is recorded as skipped. So what happens does not depend on when a zone or `run_at` change
+        is made, and no two nightly runs fall within COVER_SPAN. The store is read first, so a lost store is found when
+        the add-on starts, not when Core answers. A busy lock, or Core not answering with Home Assistant's zone, leaves
+        the judging for a later tick: nothing is run, settled or written until a slot can be placed."""
         now = self.now()
+        raw = self.store.state()
         if not self.zone_known():
             return
-        raw = self.store.state()
         state = self.ledgered(raw, now)
-        if not (self.first_run_due(state) or self.unsettled(now, state) or state["slots"] != raw.get("slots")):
+        if not (self.first_run_due(state) or self.due(now, state) or state["slots"] != raw.get("slots")):
             return
         with self.exclusive() as held:
             if not held:
@@ -725,25 +739,34 @@ class Loops:
             raw = self.store.state()
             state = self.ledgered(raw, now)
             first = self.first_run_due(state)
-            ranges = self.unsettled(now, state)
-            slot = self.latest_slot(now)
-            latest = slot.date()
-            run_latest = first or (bool(ranges) and ranges[-1][1] == latest and now - slot <= SLOT_GRACE)
-            if run_latest and ranges and ranges[-1][1] == latest:
-                begin, _ = ranges.pop()
-                if begin < latest:
-                    ranges.append((begin, latest - dt.timedelta(days=1)))
-            for begin, end in ranges:
-                self.skip(state, begin, end, now)
-            if ranges or state["slots"] != raw.get("slots"):
+            latest = self.latest_slot(now)
+            # a store that never completed a run runs once at start, whatever the hour
+            run, late = (latest if first else None), []
+            for slot in self.due(now, state):
+                if first and slot == latest:
+                    continue
+                by = self.covering(state, slot)
+                if by is not None:
+                    if late:
+                        self.skip(state, late, now)
+                        late = []
+                    self.cover(state, slot, by)
+                elif slot == latest and now - slot <= SLOT_GRACE:
+                    run = slot
+                else:
+                    late.append(slot)
+            if late:
+                self.skip(state, late, now)
+            if state["slots"] != raw.get("slots") or state.get("missed") != raw.get("missed"):
                 self.store.save_state(state)
-            if run_latest:
+            if run is not None:
                 self._first_tried = self._first_tried or first
-                self._run(latest.isoformat())
+                self._run(self.slot_key(run))
 
     def first_run_due(self, state: dict) -> bool:
-        """No run ever completed, and none was attempted since this process started."""
-        return not state.get("last_run") and not state.get("last_run_unknown") and not self._first_tried
+        """No run ever completed, none was attempted since this process started, and the store is not one that was
+        lost after the add-on ran here."""
+        return not state.get("last_run") and not state.get("lost_at") and not self._first_tried
 
     def schedule(self) -> dict:
         """When the nightly run is due and what did not run: skipped nights and runs that did not finish."""
@@ -815,7 +838,8 @@ def make_handler(loops: Loops, fixed_peers: tuple[str, ...] = FIXED_PEERS):
                 c = loops.collector
                 score = next((f["value"] for f in (loops.store.latest() or {}).get("findings", []) if f["check"] == "manual_actions"), None)
                 today = loops.now().astimezone(loops.tz()).date().isoformat()
-                doc = {"connected_since": c.connected_since, "error": c.error, "failing_since": c.failing_since, "today": c.today(today), "gaps": c.gaps()[-50:], "score": score}
+                connected, error, failing = c.health()
+                doc = {"connected_since": connected, "error": error, "failing_since": failing, "today": c.today(today), "gaps": c.gaps()[-50:], "score": score}
                 self._send(200, json.dumps(doc).encode(), "application/json")
             elif path == "/api/network.json":
                 self._send(200, json.dumps(loops.store.state().get("network")).encode(), "application/json")
