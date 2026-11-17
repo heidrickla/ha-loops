@@ -48,6 +48,8 @@ LOG = logging.getLogger("loops")
 # A run more than this after its slot is skipped, not replayed: a restart or a paused VM must not
 # run the nightly checks in the middle of the day.
 SLOT_GRACE = dt.timedelta(minutes=10)
+# Home Assistant's zone is read again this often, so a zone changed in Home Assistant reaches the slot and the days.
+ZONE_REFRESH = dt.timedelta(minutes=10)
 # The scheduler looks at the clock this often, far inside SLOT_GRACE, so no slot waits on a long sleep.
 TICK_SECONDS = 30
 # How many slot outcomes the ledger keeps, and how many missed nights and unfinished runs the page lists.
@@ -203,29 +205,44 @@ class Loops:
         self.controller = ctl.Controller(data_dir)
         self.data_dir = data_dir
         self._tz: ZoneInfo | None = None
+        self._tz_read = dt.datetime.min.replace(tzinfo=dt.UTC)
         self._zone_error: str | None = None
         self._collector: col.Collector | None = None
         self._first_tried = False
         self.socket = lambda: hass_ws.CoreSocket(os.environ.get("SUPERVISOR_TOKEN", ""))
 
     def tz(self) -> ZoneInfo:
-        """Home Assistant's own time zone, read from Core once; local days and the nightly slot are its days. The
-        process's own zone is never read: the add-on's process does not get the container's TZ. Raises while Core
-        does not answer."""
+        """Home Assistant's own time zone, read from Core; local days and the nightly slot are its days. The process's
+        own zone is never read: the add-on's process does not get the container's TZ. Raises until Core has answered
+        once; `zone_known` keeps it current."""
         if self._tz is None:
-            self._tz = ZoneInfo(self.api.core("/config")["time_zone"])
+            self._set_zone(ZoneInfo(self.api.core("/config")["time_zone"]))
         return self._tz
 
+    def _set_zone(self, zone: ZoneInfo) -> None:
+        if self._tz is not None and zone != self._tz:
+            LOG.info("Home Assistant's time zone changed from %s to %s", self._tz, zone)
+        self._tz, self._tz_read = zone, self.now()
+        if self._collector is not None:
+            self._collector.tz = zone
+
     def zone_known(self) -> bool:
-        """Whether Home Assistant's zone could be read. A failed read is logged once while its error stays the same."""
+        """Whether Home Assistant's zone is known, read again every ZONE_REFRESH: the zone can be changed in Home
+        Assistant while the add-on runs. A failed read keeps the zone last read, so Core restarting at the slot costs
+        no night. A failed read is logged once while its error stays the same."""
+        if self._tz is not None and abs(self.now() - self._tz_read) < ZONE_REFRESH:
+            return True
         try:
-            self.tz()
+            self._set_zone(ZoneInfo(self.api.core("/config")["time_zone"]))
         except Exception as err:
             error = f"{type(err).__name__}: {err}"
             if error != self._zone_error:
-                LOG.warning("the nightly slot waits for Home Assistant's time zone: %s", error)
+                if self._tz is None:
+                    LOG.warning("the nightly slot waits for Home Assistant's time zone: %s", error)
+                else:
+                    LOG.warning("Home Assistant's time zone could not be read again, %s stands: %s", self._tz, error)
                 self._zone_error = error
-            return False
+            return self._tz is not None
         self._zone_error = None
         return True
 

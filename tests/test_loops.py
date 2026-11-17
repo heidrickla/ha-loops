@@ -1780,3 +1780,27 @@ def test_a_run_record_the_page_could_not_read_is_on_the_page_after_the_night_run
     loops.tick()  # the line written with the run's mark stays through the run's own commit
     state = loops.store.state()
     assert state["slots"]["2026-09-20"]["outcome"] == "ran" and kinds(loops) == ["unreadable"] and "latest.json" in state["missed"][0]["detail"]
+
+
+def test_a_zone_change_while_running_moves_the_slot_and_the_days(supervisor, tmp_path, zone):
+    zone("America/Chicago")
+    new_york = ZoneInfo("America/New_York")
+    start = dt.datetime(2026, 11, 16, 12, 0, tzinfo=CHICAGO).astimezone(dt.UTC)
+    clock = Clock(start)
+    loops = scheduled(supervisor, tmp_path, clock, run_at="21:30")
+    assert loops.collector.tz == CHICAGO
+    until = dt.datetime(2026, 11, 18, 23, 0, tzinfo=new_york).astimezone(dt.UTC)
+    ran, at = drive(loops, clock, start, until, [(start + dt.timedelta(hours=1), lambda: zone("America/New_York"))])
+    assert [t.astimezone(new_york).strftime("%Y-%m-%d %H:%M") for t in at] == ["2026-11-16 21:30", "2026-11-17 21:30", "2026-11-18 21:30"], at
+    assert ran == ["2026-11-16", "2026-11-17", "2026-11-18"] and not kinds(loops)
+    assert loops.collector.tz == new_york and loops.schedule()["next"] == "2026-11-19T21:30:00-05:00"
+
+
+def test_core_not_answering_at_the_slot_does_not_cost_a_night_once_the_zone_is_known(supervisor, tmp_path, zone, monkeypatch):
+    zone("America/Chicago")
+    start = dt.datetime(2026, 11, 16, 12, 0, tzinfo=CHICAGO).astimezone(dt.UTC)
+    clock = Clock(start)
+    loops = scheduled(supervisor, tmp_path, clock, run_at="21:30")
+    down = [(dt.datetime(2026, 11, 16, 20, 0, tzinfo=CHICAGO).astimezone(dt.UTC), lambda: monkeypatch.setitem(SUPERVISOR, "/core/api/config", None))]
+    ran, at = drive(loops, clock, start, dt.datetime(2026, 11, 16, 23, 0, tzinfo=CHICAGO).astimezone(dt.UTC), down)
+    assert ran == ["2026-11-16"] and at[0].astimezone(CHICAGO).strftime("%H:%M") == "21:30" and not kinds(loops)
