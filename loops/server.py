@@ -159,11 +159,22 @@ class Store:
         os.replace(tmp, path)
 
     def state(self) -> dict:
-        return self._read("state.json", {}, state_shape, self._rebuilt_state)
+        with self._mend:
+            doc = self._read("state.json", None, state_shape, self._rebuilt_state)
+            if doc is not None:
+                return doc
+            if self.latest() is None:
+                return {}  # a new install: its first run runs at start
+            # Absent while a run record exists is a state lost, not a new install, and must not run the night at midday.
+            detail = "state.json was missing while latest.json holds a run; the schedule starts again from that run"
+            LOG.warning(detail)
+            stamp = self.now().astimezone(dt.UTC).isoformat(timespec="seconds")
+            self._aside.append({"kind": "unreadable", "at": stamp, "recorded": stamp, "detail": detail})
+            return self._rebuilt_state()
 
     def _rebuilt_state(self) -> dict:
-        """A state set aside starts again from the run record: its last run seeds the ledger, as an upgrade from 0.14
-        does, so the day goes on without a run and the next slot runs."""
+        """A state set aside or lost starts again from the run record: its last run seeds the ledger, as an upgrade from
+        0.14 does, so the day goes on without a run and the next slot runs."""
         latest = self.latest()
         return self.save_state({"last_run": latest["ran_at"]} if latest else {})
 
@@ -210,6 +221,8 @@ class Loops:
         self._tz_read = dt.datetime.min.replace(tzinfo=dt.UTC)
         self._zone_error: str | None = None
         self._collector: col.Collector | None = None
+        # Why the collector last stopped with an error; the nightly run reports it while the collector is not connected.
+        self._collector_error: str | None = None
         self._first_tried = False
         self.socket = lambda: hass_ws.CoreSocket(os.environ.get("SUPERVISOR_TOKEN", ""))
 
@@ -269,6 +282,7 @@ class Loops:
                 raise RuntimeError("collector exited")
             except Exception as err:
                 error = f"{type(err).__name__}: {err}"
+                self._collector_error = error
                 if error != last_error:
                     LOG.warning("collector setup failed: %s", error)
                     last_error = error
@@ -309,13 +323,17 @@ class Loops:
             s = self.collector.score(today)
         except Exception as err:
             return [checks.finding("manual_actions", "warn", f"action record unreadable: {type(err).__name__}: {err}")]
+        out = []
+        if self._collector_error and not self.collector.connected_since:
+            # A collector that keeps failing records nothing; whatever the cause, the night says so.
+            out.append(checks.finding("manual_actions", "warn", f"manual-action collector not recording: {self._collector_error}"))
         title = f"manual actions: {s['complete_days']} complete days of {s['needed_days']}, {s['supported']} actions"
         if "hour_bucket" in s:
             hb = s["hour_bucket"]
             title += f"; hour buckets reproduce {hb['reproduced']} of {hb['of']} held out with {hb['false_positives']} false positives"
         if s["provisional"]:
             title += " (provisional)"
-        return [checks.finding("manual_actions", "info", title, value=s)]
+        return [*out, checks.finding("manual_actions", "info", title, value=s)]
 
     def network(self, previous: dict | None) -> tuple[list[dict], dict | None]:
         def cameras() -> dict[str, str]:

@@ -2,10 +2,11 @@
 
 ## 0.15.1
 
-- A store file the add-on cannot read (`state.json`, `latest.json` or `history.json` left empty, cut short or in a shape the scheduler cannot use) no longer stops the nightly run: until now every check raised and no night ran again. The file is kept as `<name>.unreadable-<time>` and read as empty, and the page says so. A state set aside starts again from the latest run record, so nothing runs in the middle of the day and the next night runs.
-- A change to Home Assistant's time zone reaches the nightly slot and the local days within 10 minutes; until now the zone read at start held until the add-on restarted. While Core does not answer, the zone last read stands.
+- A store file the add-on cannot read (`state.json`, `latest.json` or `history.json` left empty, cut short or in a shape the scheduler cannot use) no longer stops the nightly run: until now every check raised and no night ran again. The file is kept as `<name>.unreadable-<time>` and read as empty, and the page says so. A state set aside starts again from the latest run record, so nothing runs in the middle of the day and the next night runs. A `state.json` that is gone while `latest.json` holds a run is treated the same way, not as a new install: until now that ran the nightly checks and the backup sweep at the next tick, whatever the hour.
+- A change to Home Assistant's time zone reaches the nightly slot and the local days within 10 minutes; until now the zone read at start held until the add-on restarted. While Core does not answer, the zone last read stands. No night runs twice; a change that puts the night's slot in the past (Chicago to Tokyo in the afternoon) records that night as skipped.
 - The backup sweep decides a backup's age on its exact time: a backup a few minutes under `backup_sweep_days` was removed, and an automatic backup up to 7 minutes over two days old, or dated a few minutes ahead, counted as the recent off-site copy.
-- Each removal the sweep asks for is written to `/data/backup_sweep.jsonl` before it is asked; a run stopped partway names the backups its sweep had asked to remove on the page.
+- Each removal the sweep asks for is written to `/data/backup_sweep.jsonl` before it is asked; a run stopped partway names the backups its sweep had asked to remove on the page. A removal whose line cannot be written is not asked for, and neither is any after it; those already made are still confirmed and named.
+- A heartbeat file the manual-action collector cannot read no longer stops it at start. A collector that keeps failing, for any reason, is a warning in the nightly run while it is not connected; until now the night reported the action record as info.
 
 ## 0.15.0
 

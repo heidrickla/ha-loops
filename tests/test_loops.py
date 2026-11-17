@@ -1741,6 +1741,19 @@ def test_a_state_that_cannot_be_read_is_set_aside_and_no_night_is_lost(superviso
     assert runs_made(loops) == 2 and state["slots"]["2026-09-20"]["outcome"] == "ran" and kinds(loops) == ["unreadable"]
 
 
+def test_a_state_lost_while_the_run_record_stays_runs_nothing_in_the_day(supervisor, tmp_path):
+    clock = Clock(local_at(3, 30, day=19))
+    loops = scheduled(supervisor, tmp_path, clock, last_run=local_at(3, 30, day=18))
+    loops.tick()
+    (tmp_path / "state.json").unlink()
+    clock.at = local_at(14, 0, day=19)
+    loops.tick()  # a lost state is not a new install: no first run at midday
+    assert runs_made(loops) == 1 and kinds(loops) == ["unreadable"] and "missing" in loops.store.state()["missed"][0]["detail"]
+    clock.at = local_at(3, 30, day=20)
+    loops.tick()
+    assert runs_made(loops) == 2 and loops.store.state()["slots"]["2026-09-20"]["outcome"] == "ran"
+
+
 def test_a_run_history_that_cannot_be_read_is_set_aside_and_the_night_runs(supervisor, tmp_path):
     clock = Clock(local_at(3, 30, day=19))
     loops = scheduled(supervisor, tmp_path, clock, last_run=local_at(3, 30, day=18))
@@ -1796,6 +1809,19 @@ def test_a_zone_change_while_running_moves_the_slot_and_the_days(supervisor, tmp
     assert loops.collector.tz == new_york and loops.schedule()["next"] == "2026-11-19T21:30:00-05:00"
 
 
+def test_a_zone_change_that_moves_the_slot_into_the_past_records_that_night_and_repeats_none(supervisor, tmp_path, zone):
+    zone("America/Chicago")
+    tokyo = ZoneInfo("Asia/Tokyo")
+    start = dt.datetime(2026, 11, 16, 12, 0, tzinfo=CHICAGO).astimezone(dt.UTC)
+    clock = Clock(start)
+    loops = scheduled(supervisor, tmp_path, clock, run_at="21:30")
+    until = dt.datetime(2026, 11, 18, 23, 0, tzinfo=tokyo).astimezone(dt.UTC)
+    # at 13:00 Chicago it is already the 17th in Tokyo: the 16th's 21:30 there has passed
+    ran, at = drive(loops, clock, start, until, [(start + dt.timedelta(hours=1), lambda: zone("Asia/Tokyo"))])
+    assert ran == ["2026-11-17", "2026-11-18"] and [t.astimezone(tokyo).strftime("%H:%M") for t in at] == ["21:30", "21:30"]
+    assert kinds(loops) == ["late"] and loops.store.state()["slots"]["2026-11-16"]["outcome"] == "late"
+
+
 def test_core_not_answering_at_the_slot_does_not_cost_a_night_once_the_zone_is_known(supervisor, tmp_path, zone, monkeypatch):
     zone("America/Chicago")
     start = dt.datetime(2026, 11, 16, 12, 0, tzinfo=CHICAGO).astimezone(dt.UTC)
@@ -1804,3 +1830,70 @@ def test_core_not_answering_at_the_slot_does_not_cost_a_night_once_the_zone_is_k
     down = [(dt.datetime(2026, 11, 16, 20, 0, tzinfo=CHICAGO).astimezone(dt.UTC), lambda: monkeypatch.setitem(SUPERVISOR, "/core/api/config", None))]
     ran, at = drive(loops, clock, start, dt.datetime(2026, 11, 16, 23, 0, tzinfo=CHICAGO).astimezone(dt.UTC), down)
     assert ran == ["2026-11-16"] and at[0].astimezone(CHICAGO).strftime("%H:%M") == "21:30" and not kinds(loops)
+
+
+class ZoneOnly:
+    def core(self, path):
+        assert path == "/config"
+        return {"time_zone": "America/Chicago"}
+
+
+def stop_after(waits: int) -> threading.Event:
+    stop, seen = threading.Event(), []
+
+    def wait(seconds):
+        seen.append(seconds)
+        if len(seen) >= waits:
+            stop.set()
+        return stop.is_set()
+
+    stop.wait = wait
+    return stop
+
+
+def test_a_heartbeat_file_that_cannot_be_read_does_not_stop_the_collector(tmp_path):
+    loops = srv.Loops(options(), str(tmp_path), api=ZoneOnly())
+    (tmp_path / "alive.json").write_bytes(b"")
+    asked = []
+
+    class Down:
+        def __enter__(self):
+            asked.append(1)
+            raise OSError("Core restarting")
+
+        def __exit__(self, *a):
+            return False
+
+    loops.socket = Down
+    loops.run_collector(stop_after(3))
+    assert asked, "the collector never asked Core for the event stream"
+
+
+def test_a_collector_that_keeps_failing_is_a_warning_in_the_nightly_run(tmp_path, monkeypatch):
+    loops = srv.Loops(options(), str(tmp_path), api=ZoneOnly())
+    monkeypatch.setattr(srv.col.Collector, "run", lambda self, stop, connect: (_ for _ in ()).throw(OSError("read-only file system")))
+    loops.run_collector(stop_after(2))
+    out = loops.loop4(NOW)
+    assert [f["severity"] for f in out] == ["warn", "info"] and out[0]["title"] == "manual-action collector not recording: OSError: read-only file system"
+    loops.collector.connected_since = NOW.isoformat()  # connected again: nothing to report
+    assert [f["severity"] for f in loops.loop4(NOW)] == ["info"]
+
+
+LOUD_FILES = {
+    "the automation fire counts": ("automation_fires.json", b"{", "logbook read failed: JSONDecodeError"),
+    "a torn override line": ("overrides.jsonl", b'{"when": "2026-09-', "logbook read failed: JSONDecodeError"),
+    "a torn manual-action line": ("actions/2026-09-19.jsonl", b'{"at": "2026-', "action record unreadable: JSONDecodeError"),
+}
+
+
+@pytest.mark.parametrize(("rel", "content", "title"), list(LOUD_FILES.values()), ids=list(LOUD_FILES))
+def test_another_loops_record_that_cannot_be_read_is_a_warning_every_night_and_stops_nothing(supervisor, tmp_path, rel, content, title):
+    clock = Clock(local_at(3, 30, day=20))
+    loops = scheduled(supervisor, tmp_path, clock, last_run=local_at(3, 30, day=19))
+    (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / rel).write_bytes(content)
+    # connected since the 18th, so the 19th is a complete day the action record reads
+    (tmp_path / "gaps.jsonl").write_text(json.dumps({"from": "2026-09-17T00:00:00+00:00", "to": "2026-09-18T00:00:00+00:00", "reason": "start"}) + "\n")
+    loops.tick()
+    assert loops.store.state()["slots"]["2026-09-20"]["outcome"] == "ran"
+    assert any(f["severity"] == "warn" and f["title"].startswith(title) for f in loops.store.latest()["findings"])

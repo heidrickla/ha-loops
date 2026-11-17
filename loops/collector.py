@@ -131,11 +131,18 @@ class Collector:
         os.replace(tmp, os.path.join(self.dir, "alive.json"))
 
     def last_alive(self) -> str | None:
+        """The last heartbeat. One that cannot be read is none: the gap of a restart then starts now, and the
+        collector still starts."""
         path = os.path.join(self.dir, "alive.json")
         if not os.path.exists(path):
             return None
-        with open(path, encoding="utf-8") as fh:
-            return json.load(fh).get("at")
+        try:
+            with open(path, encoding="utf-8") as fh:
+                at = json.load(fh).get("at")
+        except (ValueError, AttributeError) as err:
+            LOG.warning("the heartbeat file could not be read (%s); the gap of this restart starts now", type(err).__name__)
+            return None
+        return at if isinstance(at, str) else None
 
     def run(self, stop: threading.Event, connect, now=lambda: dt.datetime.now(dt.UTC)) -> None:
         """Subscribe and record until stopped; reconnect with backoff, writing each gap. The gap of a
