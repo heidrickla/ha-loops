@@ -59,8 +59,11 @@ TICK_SECONDS = 30
 # A slot with a nightly run started this close to it is covered, not run: a zone or `run_at` change never runs the
 # nightly twice in this span. Consecutive slots are 23 to 25 hours apart, so a nightly on time never covers the next.
 COVER_SPAN = dt.timedelta(hours=20)
-# The outcomes of a nightly run that started; each covers the slots within COVER_SPAN of it.
-RUN_OUTCOMES = ("ran", "failed", "interrupted")
+# Every run's start and kind, one line each, written before the run starts: the only record of what ran.
+RUN_LOG = "runs.jsonl"
+RUN_LOG_KEPT = 1000
+# The kinds of run that cover a slot: the nightly, and the run at start of a new install. A manual run never does.
+COVERING_KINDS = ("nightly", "first")
 # How many slot outcomes the ledger keeps, and how many missed nights and unfinished runs the page lists.
 SLOTS_KEPT = 60
 # A manual-action collector not connected this long is a warning in the nightly run; a Core restart is shorter.
@@ -119,8 +122,10 @@ def state_shape(doc) -> None:
             if entry.get("written") is not None:
                 _aware(entry["written"])
     running = doc.get("running")
-    if running is not None and not (isinstance(running, dict) and isinstance(running.get("started"), str)):
-        raise TypeError("running mark without its start")
+    if running is not None:
+        if not (isinstance(running, dict) and isinstance(running.get("started"), str) and isinstance(running.get("slot"), str | None)):
+            raise TypeError("running mark without its start")
+        _aware(running["started"])
     missed = doc.get("missed", [])
     if not isinstance(missed, list) or not all(isinstance(m, dict) for m in missed):
         raise TypeError("missed is not a list of lines")
@@ -242,9 +247,10 @@ class Store:
         write_durably(self._path(name), json.dumps(doc))
 
     def ran_before(self) -> bool:
-        """Whether the add-on has run here: a run record, a run's findings or a store file set aside."""
+        """Whether the add-on has run here: a run started (the run log), a run record, a run's findings or a store file
+        set aside."""
         names = os.listdir(self.dir)
-        return any(n in ("latest.json", "history.json") or ".unreadable-" in n for n in names) or bool(os.listdir(self._path("findings")))
+        return any(n in ("latest.json", "history.json", RUN_LOG) or ".unreadable-" in n for n in names) or bool(os.listdir(self._path("findings")))
 
     def last_run(self) -> str | None:
         """The last run the run record holds: latest.json, else the newest row of history.json."""
@@ -319,6 +325,8 @@ class Loops:
         self._tz_read = dt.datetime.min.replace(tzinfo=dt.UTC)
         self._zone_error: str | None = None
         self._collector: col.Collector | None = None
+        # the HTTP, nightly and collector threads each ask for the collector; one builds it
+        self._collector_lock = threading.Lock()
         self._first_tried = False
         self.socket = lambda: hass_ws.CoreSocket(os.environ.get("SUPERVISOR_TOKEN", ""))
 
@@ -359,9 +367,10 @@ class Loops:
 
     @property
     def collector(self) -> col.Collector:
-        if self._collector is None:
-            self._collector = col.Collector(self.data_dir, self.tz())
-        return self._collector
+        with self._collector_lock:
+            if self._collector is None:
+                self._collector = col.Collector(self.data_dir, self.tz())
+            return self._collector
 
     def run_collector(self, stop: threading.Event) -> None:
         backoff, last_error = 10, None
@@ -485,6 +494,7 @@ class Loops:
             yield False
             return
         try:
+            self.upgrade_run_log()
             self.recover_running("interrupted", "did not finish; it is marked failed and not resumed")
             yield True
         except Exception as err:
@@ -494,32 +504,76 @@ class Loops:
             self.lock.release()
 
     def ledgered(self, state: dict, now: dt.datetime) -> dict:
-        """The state with its slot ledger, as `now` can trust it. Each slot is keyed by its UTC instant. An entry carries
-        the clock reading it was written under (`written`); one written after `now` came from a clock that was ahead, so
-        it stands for no slot and is dropped. A state from before the ledger (0.14) has the slot of its `last_run`
-        settled as ran; a 0.15.0 ledger, keyed by local date, takes each date's slot in the zone and `run_at` now. A
-        state rebuilt with no readable run time has the latest slot at the time the loss was found (`lost_at`) settled
-        as unknown, so every slot after it is judged and nothing before it."""
+        """The state with its outcome ledger, each slot keyed by its UTC instant. What ran is not read here: the run log
+        holds it. An outcome for a slot still to come was written by a clock that was ahead and is dropped, so the
+        slot is judged when it comes, against the run log. A 0.15.0 entry, kept by local date, is placed at its own
+        recorded time, not at that date's slot in the zone and `run_at` now. A state from before the ledger (0.14),
+        or one rebuilt after a loss, places the latest slot of its last run, or of when the loss was found, as unknown:
+        that run may have been a manual one, so it covers nothing, and every later slot is judged."""
         slots = state.get("slots")
         if slots is None:
             slots = {}
-            if state.get("last_run"):
-                slots[self.slot_key(self.latest_slot(_aware(state["last_run"])))] = {"outcome": "ran", "at": state["last_run"], "written": state["last_run"]}
-            elif state.get("lost_at"):
-                slots[self.slot_key(self.latest_slot(_aware(state["lost_at"])))] = {"outcome": "unknown", "at": state["lost_at"], "written": state["lost_at"]}
+            seed = state.get("last_run") or state.get("lost_at")
+            if seed:
+                slots[self.slot_key(self.latest_slot(_aware(seed)))] = {"outcome": "unknown", "at": seed, "written": seed}
         kept: dict[str, dict] = {}
         for key, entry in sorted(slots.items()):
-            if _aware(entry.get("written") or entry["at"]) <= now:
-                kept.setdefault(self.slot_key(self.slot_of(key)), entry)
+            instant = _aware(entry["at"]) if len(key) == 10 else _aware(key)
+            if instant <= now:
+                kept.setdefault(self.slot_key(instant), entry)
         return {**state, "slots": kept}
+
+    def run_log(self) -> list[dict]:
+        """The run log's readable lines, oldest first; a line that is not a run's start is passed over."""
+        entries = []
+        for e in read_lines(os.path.join(self.data_dir, RUN_LOG)):
+            try:
+                _aware(e["started"])
+                if e.get("clock_read") is not None:
+                    _aware(e["clock_read"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            entries.append(e)
+        return entries
+
+    def runs(self, now: dt.datetime) -> list[dict]:
+        """The run log, oldest first. An entry dated after `now` was written by a clock that was ahead: it is kept and
+        clamped to `now`, once and on disk, so it still covers the slots near the time it ran. Call it holding the lock."""
+        path = os.path.join(self.data_dir, RUN_LOG)
+        entries = self.run_log()
+        stamp = now.isoformat(timespec="seconds")
+        ahead = [e for e in entries if _aware(e["started"]) > now]
+        if ahead or len(entries) > RUN_LOG_KEPT:
+            for e in ahead:
+                e["clock_read"], e["started"] = e.get("clock_read") or e["started"], stamp
+            entries = entries[-RUN_LOG_KEPT:]
+            write_durably(path, "".join(json.dumps(e, separators=(",", ":")) + "\n" for e in entries))
+        return entries
+
+    def log_run(self, started: dt.datetime, kind: str, slot_id: str | None) -> None:
+        """A run's line in the run log, on disk before the run starts, so a run that dies still counts."""
+        append_line(os.path.join(self.data_dir, RUN_LOG), {"started": started.isoformat(timespec="seconds"), "kind": kind, "slot": slot_id})
+
+    def upgrade_run_log(self) -> None:
+        """A 0.15.0 state, which kept nights by local date, gives the run log the nightly runs it holds (those its
+        ledger says ran, failed or were interrupted, and one its running mark says did not finish), each at its own
+        recorded start. A start already in the log, as written or as the clock read it, is not added again."""
+        state = self.store.state()
+        old = {_aware(e["at"]) for k, e in (state.get("slots") or {}).items() if len(k) == 10 and e.get("outcome") in ("ran", "failed", "interrupted")}
+        running = state.get("running") or {}
+        if len(running.get("slot") or "") == 10:
+            old.add(_aware(running["started"]))
+        if not old:
+            return
+        have = {_aware(t) for e in self.run_log() for t in (e["started"], e.get("clock_read")) if t}
+        for at in sorted(old - have):
+            self.log_run(at, "nightly", None)
 
     def slot_key(self, slot: dt.datetime) -> str:
         return slot.astimezone(dt.UTC).isoformat(timespec="seconds")
 
     def slot_of(self, key: str) -> dt.datetime:
-        """The slot a ledger key names: a UTC instant, or a local date as 0.15.0 wrote it, placed in the zone now."""
-        if len(key) == 10:
-            return self.slot_at(dt.date.fromisoformat(key))
+        """The slot a ledger key or a running mark names, by its UTC instant."""
         return _aware(key)
 
     def settle(self, state: dict, slot_id: str, outcome: str, at: str, **extra) -> None:
@@ -544,6 +598,8 @@ class Loops:
         run = state.pop("running", None)
         if run is None:
             return
+        if len(run.get("slot") or "") == 10:  # 0.15.0 named the slot by local date: placed at the run's own start
+            run["slot"] = self.slot_key(_aware(run["started"]))
         saved = self.store.latest()
         if saved and saved.get("ran_at") == run["started"]:
             LOG.info("the run that started %s was saved; its state write is finished", run["started"])
@@ -569,10 +625,12 @@ class Loops:
         with self.exclusive() as held:
             return self._run() if held else None
 
-    def _run(self, slot_id: str | None = None) -> dict:
+    def _run(self, slot_id: str | None = None, kind: str | None = None) -> dict:
         started = time.monotonic()
         now = self.now()
+        # the state is read first: on a new install the run's own line would make it a store lost after a run
         state = self.ledgered(self.store.state(), now)
+        self.log_run(now, kind or ("nightly" if slot_id else "manual"), slot_id)
         # The mark stays until the run is saved, so a start that finds it knows the run never finished. The run
         # carries what was written, so a line about a file set aside since the last write is not lost at the commit.
         marked = self.store.save_state({**state, "running": {"started": now.isoformat(timespec="seconds"), "slot": slot_id}})
@@ -688,11 +746,12 @@ class Loops:
             day += dt.timedelta(days=1)
         return out
 
-    def covering(self, state: dict, slot: dt.datetime) -> dt.datetime | None:
-        """The nightly run, started or finished, within COVER_SPAN of `slot`: the nightly ran already, so the slot is not
-        run again, whatever moved it there (a zone or `run_at` change)."""
-        near = [_aware(e["at"]) for e in state["slots"].values() if e["outcome"] in RUN_OUTCOMES and abs(_aware(e["at"]) - slot) < COVER_SPAN]
-        return max(near) if near else None
+    def covering(self, runs: list[dict], slot: dt.datetime) -> dict | None:
+        """The latest nightly run (or a new install's run at start) in the run log started within COVER_SPAN of `slot`,
+        whether it finished, failed or died: the nightly ran already, so the slot is not run again, whatever moved it
+        there (a zone or `run_at` change, a clock step). A manual run covers nothing."""
+        near = [e for e in runs if e.get("kind") in COVERING_KINDS and abs(_aware(e["started"]) - slot) < COVER_SPAN]
+        return max(near, key=lambda e: _aware(e["started"])) if near else None
 
     def skip(self, state: dict, slots: list[dt.datetime], now: dt.datetime) -> None:
         """Record consecutive skipped slots: each in the ledger (the newest SLOTS_KEPT can be held), the run
@@ -709,9 +768,16 @@ class Loops:
         LOG.warning(detail)
         self.note(state, "late", first_slot.isoformat(timespec="seconds"), detail, to=last_slot.isoformat(timespec="seconds"), count=count)
 
-    def cover(self, state: dict, slot: dt.datetime, by: dt.datetime) -> None:
-        """Record a slot the nightly run at `by` covered: it is not run, and the page says so."""
-        at = slot.isoformat(timespec="seconds")
+    def cover(self, state: dict, slot: dt.datetime, run: dict) -> None:
+        """Record a slot the nightly `run` covered: it is not run, and the page says so. When that run was this slot's
+        own (its outcome was dropped after the clock stepped back), the slot gets the outcome that run ended with: failed
+        or interrupted when the page has that line about it, else ran."""
+        if run.get("slot") == self.slot_key(slot):
+            began = run.get("clock_read") or run["started"]
+            ended = [m["kind"] for m in state.get("missed", []) if m.get("at") == began and m.get("kind") in ("failed", "interrupted")]
+            self.settle(state, run["slot"], ended[-1] if ended else "ran", began)
+            return
+        at, by = slot.isoformat(timespec="seconds"), _aware(run["started"])
         by_local = by.astimezone(self.tz())
         self.settle(state, self.slot_key(slot), "covered", at, by=by_local.isoformat(timespec="seconds"))
         hours = round(abs((slot - by).total_seconds()) / 3600, 1)
@@ -721,7 +787,8 @@ class Loops:
 
     def tick(self) -> None:
         """Judge every slot that has come, once; the scheduler calls it every TICK_SECONDS. Each slot gets one outcome:
-        covered when a nightly run started within COVER_SPAN of it, else the latest runs within SLOT_GRACE of its time,
+        covered when the run log holds a nightly run started within COVER_SPAN of it, else the latest runs within
+        SLOT_GRACE of its time,
         and every other slot is recorded as skipped. So what happens does not depend on when a zone or `run_at` change
         is made, and no two nightly runs fall within COVER_SPAN. The store is read first, so a lost store is found when
         the add-on starts, not when Core answers. A busy lock, or Core not answering with Home Assistant's zone, leaves
@@ -738,6 +805,7 @@ class Loops:
                 return
             raw = self.store.state()
             state = self.ledgered(raw, now)
+            runs = self.runs(now)
             first = self.first_run_due(state)
             latest = self.latest_slot(now)
             # a store that never completed a run runs once at start, whatever the hour
@@ -745,7 +813,7 @@ class Loops:
             for slot in self.due(now, state):
                 if first and slot == latest:
                     continue
-                by = self.covering(state, slot)
+                by = self.covering(runs, slot)
                 if by is not None:
                     if late:
                         self.skip(state, late, now)
@@ -761,12 +829,12 @@ class Loops:
                 self.store.save_state(state)
             if run is not None:
                 self._first_tried = self._first_tried or first
-                self._run(self.slot_key(run))
+                self._run(self.slot_key(run), "first" if first else "nightly")
 
     def first_run_due(self, state: dict) -> bool:
-        """No run ever completed, none was attempted since this process started, and the store is not one that was
-        lost after the add-on ran here."""
-        return not state.get("last_run") and not state.get("lost_at") and not self._first_tried
+        """No run ever completed here (no last run in the state, no run record, findings or file set aside) and none
+        was attempted since this process started."""
+        return not state.get("last_run") and not state.get("lost_at") and not self._first_tried and not self.store.ran_before()
 
     def schedule(self) -> dict:
         """When the nightly run is due and what did not run: skipped nights and runs that did not finish."""

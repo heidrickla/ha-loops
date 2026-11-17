@@ -82,7 +82,7 @@ Versions before 0.15.0 read `run_at` in the add-on process's own zone, which is 
 1. Set `run_at` to that time in Home Assistant's zone, and save without restarting the add-on: the old version would read the new value in UTC. 03:30 UTC is 21:30 in America/Chicago while standard time is in force.
 2. Update. The new version starts with the new `run_at`.
 
-The order matters because the first start of 0.15.0 judges the nights at the `run_at` it reads, and a night that has an outcome keeps it. With the state the old version left, that start counts the night of its last run as ran, runs nothing in the middle of the day, and runs the coming night once at the new time; a night whose time passed more than 10 minutes before the start without a run is recorded as skipped.
+The order matters because the first start of 0.15.0 judges the nights at the `run_at` it reads, and a night that has an outcome keeps it. With the state the old version left, that start counts the night of its last run as settled (recorded as unknown, since that version kept no record of whether its last run was the nightly or a manual one), runs nothing in the middle of the day, and runs the coming night once at the new time; a night whose time passed more than 10 minutes before the start without a run is recorded as skipped.
 
 ## Endpoints
 

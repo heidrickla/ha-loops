@@ -18,6 +18,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import ClassVar
+from unittest import mock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -1028,12 +1029,17 @@ def test_a_store_that_never_completed_a_run_runs_at_start(supervisor, tmp_path):
     assert runs_made(loops) == 1  # the first run settled the latest slot, so no skip is recorded either
 
 
-def test_a_first_run_that_never_finished_runs_again_at_the_next_start(supervisor, tmp_path):
+def test_a_first_run_that_never_finished_covers_the_span_like_any_nightly(supervisor, tmp_path):
     clock = Clock(local_at(14, 0))
     loops = scheduled(supervisor, tmp_path, clock)
+    loops.log_run(local_at(13, 50), "first", key_of(loops, "2026-09-20"))
     loops.store.save_state({"running": {"started": local_at(13, 50).isoformat(timespec="seconds"), "slot": key_of(loops, "2026-09-20")}})
-    loops.tick()
-    assert kinds(loops) == ["interrupted"] and runs_made(loops) == 1
+    made = runs_spied(loops)
+    for at in (local_at(14, 0), local_at(14, 1), local_at(3, 30, day=21), local_at(3, 30, day=22)):
+        clock.at = at
+        loops.tick()
+    # the run that died at start is not retried; it covers the 21st, 13.7 hours later, and the 22nd runs
+    assert made == ["2026-09-22"] and kinds(loops) == ["interrupted", "covered"]
 
 
 def test_a_first_run_that_raises_is_not_retried_every_tick(supervisor, tmp_path, monkeypatch):
@@ -1177,7 +1183,8 @@ def test_a_slot_id_ahead_of_the_clock_matches_no_slot(supervisor, tmp_path):
     def entry(day):
         return {"outcome": "ran", "at": local_at(3, 30, day=day).isoformat(), "written": local_at(3, 31, day=day).isoformat()}
 
-    loops.store.save_state({**loops.store.state(), "slots": {"2026-09-19": entry(19), "2026-09-25": entry(25)}})
+    slots = {key_of(loops, "2026-09-19"): entry(19), key_of(loops, "2026-09-25"): entry(25)}
+    loops.store.save_state({**loops.store.state(), "slots": slots})
     loops.tick()
     state = loops.store.state()
     assert runs_made(loops) == 1 and not kinds(loops) and "2026-09-25" not in by_day(loops, state)
@@ -1209,16 +1216,18 @@ def drive(loops: srv.Loops, clock: Clock, start: dt.datetime, until: dt.datetime
     ran: list[str | None] = []
     at: list[dt.datetime] = []
     clock.at = start
-    if seed:
-        before = loops.latest_slot(start).date().isoformat()
-        earlier = (start - dt.timedelta(days=1)).isoformat(timespec="seconds")
-        loops.store.save_state({"last_run": earlier, "slots": {before: {"outcome": "ran", "at": earlier, "written": earlier}}})
+    if seed:  # the night before ran, a day before the start
+        before = loops.slot_key(loops.latest_slot(start))
+        earlier = start - dt.timedelta(days=1)
+        stamp = earlier.isoformat(timespec="seconds")
+        loops.log_run(earlier, "nightly", before)
+        loops.store.save_state({"last_run": stamp, "slots": {before: {"outcome": "ran", "at": stamp, "written": stamp}}})
     real = loops._run
 
-    def spy(slot_id=None):
+    def spy(slot_id=None, *rest):
         ran.append(day_of(loops, slot_id))
         at.append(clock.at)
-        return real(slot_id)
+        return real(slot_id, *rest)
 
     loops._run = spy
     loops.scheduler(FakeStop(clock, until, events))
@@ -1389,7 +1398,8 @@ def test_a_state_from_before_the_ledger_neither_repeats_a_run_nor_reports_a_skip
     ran, _ = drive(loops, clock, start, local_instant(2026, 9, 23, 5), seed=False)
     state = loops.store.state()
     assert ran == ["2026-09-22", "2026-09-23"] and not kinds(loops)
-    assert by_day(loops, state)["2026-09-21"]["outcome"] == "ran"
+    # 0.14 kept no kind of run: its last run may have been a manual one, so its night is unknown and covers nothing
+    assert by_day(loops, state)["2026-09-21"]["outcome"] == "unknown"
 
 
 class TrueClock:
@@ -1437,17 +1447,23 @@ def test_a_clock_that_was_off_silences_no_true_night(supervisor, tmp_path, zone,
     assert all(dt.datetime.fromisoformat(e["written"]) <= now for e in by_day(loops).values())
 
 
-def test_an_outcome_written_under_a_clock_that_was_ahead_stands_for_no_slot(supervisor, tmp_path):
-    clock = Clock(local_at(3, 30, day=25) + dt.timedelta(seconds=2))
-    loops = scheduled(supervisor, tmp_path, clock, last_run=local_at(3, 30, day=24))
-    written = local_at(3, 30, day=25) + dt.timedelta(seconds=5)
-    loops.store.save_state({**loops.store.state(), "slots": {"2026-09-25": {"outcome": "ran", "at": written.isoformat(), "written": written.isoformat()}}})
-    loops.tick()  # the entry is from a reading later than now: no slot is settled by it
-    assert runs_made(loops) == 1 and by_day(loops)["2026-09-25"]["written"] != written.isoformat()
-    clock.at = local_at(3, 30, day=26) + dt.timedelta(minutes=1)
-    loops.store.save_state({**loops.store.state(), "slots": {"2026-09-26": {"outcome": "ran", "at": written.isoformat(), "written": local_at(3, 30, day=26).isoformat()}}})
-    loops.tick()  # written before now: it stands, nothing runs
-    assert runs_made(loops) == 1
+def test_a_run_logged_under_a_clock_that_was_ahead_covers_from_now_and_its_outcome_stands_for_no_slot(supervisor, tmp_path):
+    clock = Clock(local_at(3, 30, day=24) + dt.timedelta(minutes=1))
+    loops = scheduled(supervisor, tmp_path, clock)
+    # the clock read the 25th when the night ran; it reads the 24th again
+    ahead = local_at(3, 30, day=25) + dt.timedelta(seconds=5)
+    loops.log_run(ahead, "nightly", key_of(loops, "2026-09-25"))
+    loops.store.save_state({"last_run": ahead.isoformat(), "slots": {key_of(loops, "2026-09-25"): {"outcome": "ran", "at": ahead.isoformat(), "written": ahead.isoformat()}}})
+    loops.tick()
+    # that run happened before now, so it covers the 24th; the 25th's outcome is dropped, to be judged when it comes
+    state = loops.store.state()
+    assert runs_made(loops) == 0 and by_day(loops, state)["2026-09-24"]["outcome"] == "covered" and "2026-09-25" not in by_day(loops, state)
+    logged = [json.loads(line) for line in (tmp_path / srv.RUN_LOG).read_text().splitlines()]
+    assert logged == [{"started": clock().isoformat(timespec="seconds"), "kind": "nightly", "slot": key_of(loops, "2026-09-25"), "clock_read": ahead.isoformat(timespec="seconds")}]
+    # the 25th comes 24 hours after the clamped start: it runs
+    clock.at = local_at(3, 30, day=25) + dt.timedelta(minutes=1)
+    loops.tick()
+    assert runs_made(loops) == 1 and by_day(loops)["2026-09-25"]["outcome"] == "ran"
 
 
 @pytest.mark.parametrize("nights", [59, 61, 100])
@@ -1511,7 +1527,8 @@ def test_a_start_while_a_run_is_running_is_dropped_never_queued(supervisor, tmp_
     done = threading.Event()
     with loops.exclusive() as held:
         assert held
-        loops.store.save_state({**loops.store.state(), "running": {"started": "x"}})
+        mark = {"started": local_at(3, 29).isoformat(timespec="seconds"), "slot": None}
+        loops.store.save_state({**loops.store.state(), "running": mark})
         assert loops.schedule()["running"] is True
         results = []
         worker = threading.Thread(target=lambda: (results.append(loops.run_once()), loops.tick(), done.set()))
@@ -1521,7 +1538,7 @@ def test_a_start_while_a_run_is_running_is_dropped_never_queued(supervisor, tmp_
         assert results == [None] and runs_made(loops) == 0
         assert sum("start dropped" in r.getMessage() for r in caplog.records) == 2
         # the live run's own mark is not taken for a dead run's
-        assert loops.store.state()["running"] == {"started": "x"}
+        assert loops.store.state()["running"] == mark
     worker.join()
 
 
@@ -1671,7 +1688,7 @@ def test_a_tick_while_core_does_not_answer_runs_settles_and_skips_nothing(superv
     clock.at = slot + dt.timedelta(minutes=back_after)
     loops.tick()
     state = loops.store.state()
-    assert by_day(loops, state)["2026-11-10"]["outcome"] == "ran"
+    assert by_day(loops, state)["2026-11-10"]["outcome"] == "unknown"  # 0.14's last run, which may have been manual
     if back_after <= 10:
         assert runs_made(loops) == 1 and by_day(loops, state)["2026-11-11"]["outcome"] == "ran" and not kinds(loops)
     else:
@@ -1704,7 +1721,7 @@ def test_the_upgrade_from_the_live_state(supervisor, tmp_path, zone, name, deplo
     state = loops.store.state()
     seeded = dt.datetime.fromisoformat(last_run).astimezone(CHICAGO).date().isoformat()
     assert ran == first_runs and kinds(loops) == ["late"] * len(first_late)
-    assert by_day(loops, state)[seeded] == {"outcome": "ran", "at": last_run, "written": last_run}
+    assert by_day(loops, state)[seeded] == {"outcome": "unknown", "at": last_run, "written": last_run}
     assert sorted(i for i, e in by_day(loops, state).items() if e["outcome"] == "late") == first_late
     # the nights after: each runs once, at 21:30 Chicago time
     ran, when = drive(loops, clock, clock.at, dt.datetime(2026, 11, 13, 23, 0, tzinfo=CHICAGO).astimezone(dt.UTC), seed=False)
@@ -1735,6 +1752,8 @@ def bad_states() -> dict[str, bytes]:
         "a ledger that is false": {"last_run": last, "slots": False},
         "a ledger entry that is a string": {"last_run": last, "slots": {"2026-09-18": "ran"}},
         "a last run that is an empty string": {"last_run": ""},
+        "a running mark whose start has no offset": {"last_run": last, "running": {"started": "2026-09-18T03:30:00", "slot": None}},
+        "a running mark whose slot is a number": {"last_run": last, "running": {"started": last, "slot": 5}},
     }
     return {"empty": b"", "truncated": b'{"last_run": "2026-09-', **{k: json.dumps(v).encode() for k, v in shaped.items()}}
 
@@ -1986,9 +2005,9 @@ def runs_spied(loops: srv.Loops) -> list[str | None]:
     made: list[str | None] = []
     real = loops._run
 
-    def spy(slot_id=None):
+    def spy(slot_id=None, *rest):
         made.append(day_of(loops, slot_id))
-        return real(slot_id)
+        return real(slot_id, *rest)
 
     loops._run = spy
     return made
@@ -2244,13 +2263,28 @@ def test_a_reconnect_between_reads_of_the_collector_does_not_fail_the_nightly(tm
     assert [f["severity"] for f in out] == ["warn", "info"] and out[0]["title"].endswith("ConnectionRefusedError: refused")
 
 
-# A property test of the scheduler: random ticks, zone and run_at changes, restarts, store losses, Core outages and
-# clock steps. Runs are recorded by a stand-in for the nightly that commits the way the real run does.
+# A property test of the scheduler against a reference model of its own. The add-on runs its real nightly path (the
+# run log, the running mark, the commit, a failure, a death mid-run) with the checks that read Home Assistant stubbed,
+# through random ticks, zone and run_at changes, restarts, store losses, Core outages, clock steps and manual runs,
+# across daylight saving changes. The model places slots by its own arithmetic and keeps true time apart from the
+# add-on's clock. It checks that no two nightly runs start within COVER_SPAN of true time, less any forward clock
+# jump between them; that each nightly starts inside its slot's window; that under settled conditions every slot runs
+# when its time comes unless a nightly ran within the span, and has an outcome after; and that no slot is settled twice
+# while its ledger stands.
 
 ZONES = ["UTC", "America/Chicago", "Asia/Tokyo", "America/Los_Angeles", "Europe/London"]
-RUN_ATS = ["03:30", "23:00", "01:30", "21:30", "05:00"]
+RUN_ATS = ["03:30", "23:00", "23:30", "01:30", "02:30", "21:30", "20:00"]
+# days before each daylight saving change, and an evening start five minutes after a 23:30 slot in Chicago
+STARTS = [
+    dt.datetime(2026, 3, 5, tzinfo=dt.UTC),
+    dt.datetime(2026, 3, 26, tzinfo=dt.UTC),
+    dt.datetime(2026, 10, 22, tzinfo=dt.UTC),
+    dt.datetime(2026, 10, 29, tzinfo=dt.UTC),
+    dt.datetime(2026, 3, 5, 5, 35, tzinfo=dt.UTC),
+]
 STEP = st.one_of(
     st.tuples(st.just("wait"), st.integers(1, 30 * 60)),
+    st.tuples(st.just("to_slot"), st.integers(0, 15)),
     st.tuples(st.just("to_slot"), st.integers(0, 15)),
     st.tuples(st.just("zone"), st.sampled_from(ZONES)),
     st.tuples(st.just("run_at"), st.sampled_from(RUN_ATS)),
@@ -2258,14 +2292,63 @@ STEP = st.one_of(
     st.tuples(st.just("lose"), st.sampled_from(["state", "state and latest", "all three"])),
     st.tuples(st.just("outage"), st.booleans()),
     st.tuples(st.just("clock_step"), st.integers(-6 * 60, 6 * 60)),
+    st.tuples(st.just("manual"), st.just(0)),
+    st.tuples(st.just("fail_next"), st.just(0)),
+    st.tuples(st.just("die_next"), st.just(0)),
 )
+# How long after a setting change, a clock step or a store loss the model holds the add-on to every slot
+SETTLED = dt.timedelta(hours=48)
 
 
-def slot_instant(loops: srv.Loops, key: str) -> dt.datetime:
-    return loops.slot_at(dt.date.fromisoformat(key)) if len(key) == 10 else dt.datetime.fromisoformat(key)
+def model_slot(zone: str, run_at: str, day: dt.date) -> dt.datetime:
+    """`run_at` on `day` in `zone`, in UTC, from the offsets in force around that day: the one instant that shows that
+    wall time, the first of two when a clock change repeats it, and for one a change skips, the wall time read at the
+    offset before the change."""
+    tz, (hh, mm) = ZoneInfo(zone), map(int, run_at.split(":"))
+    wall = dt.datetime(day.year, day.month, day.day, hh, mm, tzinfo=dt.UTC)
+    midnight = dt.datetime(day.year, day.month, day.day, tzinfo=dt.UTC)
+    offsets: list[dt.timedelta] = []
+    for probe in (midnight - dt.timedelta(hours=14), midnight + dt.timedelta(hours=12), midnight + dt.timedelta(hours=36)):
+        off = probe.astimezone(tz).utcoffset()
+        if off not in offsets:
+            offsets.append(off)
+    shows = [wall - off for off in offsets if (wall - off).astimezone(tz).replace(tzinfo=dt.UTC) == wall]
+    return min(shows) if shows else wall - offsets[0]
 
 
-class Core:
+def model_latest(zone: str, run_at: str, clock: dt.datetime) -> dt.datetime:
+    day = clock.astimezone(ZoneInfo(zone)).date()
+    return max(s for d in range(-2, 2) if (s := model_slot(zone, run_at, day + dt.timedelta(days=d))) <= clock)
+
+
+class Death(BaseException):
+    """The add-on's process dying mid-run: nothing in it catches this."""
+
+
+class Injected(Exception):
+    """A check that raises, as the harness asked."""
+
+
+class Rig(srv.Loops):
+    """The real scheduler and nightly commit; the checks that read Home Assistant find nothing."""
+
+    def loop7(self, now):
+        return []
+
+    def loop4(self, now):
+        return []
+
+    def network(self, prev):
+        return [], None
+
+    def backup_sweep(self, now):
+        return []
+
+    def send_summary(self, run):
+        return None
+
+
+class FakeCore:
     def __init__(self):
         self.zone, self.down = "America/Chicago", False
 
@@ -2276,114 +2359,160 @@ class Core:
 
 
 class World:
-    """The add-on's process, its clock and the record of what it did, against the true time."""
+    """The add-on's process, its clock and the record of what it did, against true time."""
 
-    def __init__(self, data_dir: str, installed: bool):
-        self.dir, self.core = data_dir, Core()
-        self.true = dt.datetime(2026, 11, 1, 0, 0, tzinfo=dt.UTC)
-        self.offset = dt.timedelta(0)
-        self.clock = Clock(self.true)
-        self.run_at = "03:30"
-        self.events: list[tuple] = []  # ("run", true, clock, slot, fresh), ("settle", key, outcome), ("back",), ("lost", all)
-        self.ever_ran = installed
-        if installed:  # the night before ran under 0.15.0's ledger, kept by local date
-            last = "2026-10-31T08:30:00+00:00"
-            store = srv.Store(data_dir, now=self.clock)
+    def __init__(self, data_dir: str, start: dt.datetime, installed: str, run_at: str):
+        self.dir, self.core, self.run_at = data_dir, FakeCore(), run_at
+        self.true, self.offset = start, dt.timedelta(0)
+        self.clock = Clock(start)
+        self.changed = self.stepped = self.lost = start - SETTLED  # the settings it starts with are no change
+        self.ticked = dt.datetime.min.replace(tzinfo=dt.UTC)  # the first tick is the first in any window it is in
+        self.runs: list[dict] = []
+        self.events: list[tuple] = []  # ("settle", key, outcome), ("back",), ("lost",), ("ahead", by, true time)
+        self.fail_next = self.die_next = False
+        self.seeded: dt.datetime | None = None  # the 0.15.0 night's own time, which its ledger entry is kept at
+        local = start.astimezone(CHICAGO)
+        store = srv.Store(data_dir, now=self.clock)
+        if installed == "0.14":  # 0.14 kept only its last run, here a manual run in an afternoon
+            last = (local - dt.timedelta(days=1)).replace(hour=14, minute=0).isoformat(timespec="seconds")
             store.save_run({"ran_at": last, "findings": [], "counts": {}, "overrides": 0, "seconds": 0})
-            store.save_state({"last_run": last, "slots": {"2026-10-31": {"outcome": "ran", "at": last, "written": last}}})
+            store.save_state({"last_run": last})
+        elif installed == "0.15.0":  # 0.15.0 ran at its run_at then, 01:00, and kept the night by local date
+            last = local.replace(hour=1, minute=0)
+            stamp = last.isoformat(timespec="seconds")
+            store.save_run({"ran_at": stamp, "findings": [], "counts": {}, "overrides": 0, "seconds": 0})
+            store.save_state({"last_run": stamp, "slots": {last.date().isoformat(): {"outcome": "ran", "at": stamp, "written": stamp}}})
+            self.runs.append({"true": last.astimezone(dt.UTC), "kind": "nightly", "slot": None})
+            self.seeded = last.astimezone(dt.UTC)
         self.start()
+        self.tick()  # the scheduler ticks at once
 
     def start(self):
-        self.loops = srv.Loops(options(notify_target="", run_at=self.run_at), self.dir, api=self.core, now=self.clock)
-        real_settle = self.loops.settle
+        self.loops = Rig(options(notify_target="", run_at=self.run_at), self.dir, api=self.core, now=self.clock)
+        real_run, real_settle = self.loops._run, self.loops.settle
+
+        def run(slot_id=None, kind=None):
+            tz = self.loops._tz
+            made = kind or ("nightly" if slot_id else "manual")
+            r = {"true": self.true, "clock": self.clock(), "kind": made, "slot": slot_id, "zone": tz and tz.key, "run_at": self.loops.options["run_at"], "events": len(self.events)}
+            self.runs.append(r)
+            try:
+                out = real_run(slot_id, kind)
+            except Death:
+                r["end"] = "interrupted"
+                raise
+            except Injected:
+                r["end"] = "failed"
+                raise
+            r["end"] = "ran"
+            return out
 
         def settle(state, slot_id, outcome, at, **extra):
-            # the ledger's own key: a slot's UTC instant (0.15.0 and c316857 keyed it by local date)
-            key = self.loops.slot_key(self.loops.slot_of(slot_id)) if hasattr(self.loops, "slot_key") else slot_id
+            key = self.loops.slot_key(self.loops.slot_of(slot_id))
             if key not in state["slots"]:
                 self.events.append(("settle", key, outcome))
             return real_settle(state, slot_id, outcome, at, **extra)
 
-        def run(slot_id=None):
-            now = self.clock()
-            self.events.append(("run", self.true, now, slot_id and slot_instant(self.loops, slot_id), not self.ever_ran))
-            self.ever_ran = True
-            state = self.loops.ledgered(self.loops.store.state(), now)
-            state["last_run"] = now.isoformat(timespec="seconds")
-            state.pop("lost_at", None)
-            state.pop("last_run_unknown", None)
-            if slot_id:
-                self.loops.settle(state, slot_id, "ran", state["last_run"])
-            self.loops.store.save_run({"ran_at": state["last_run"], "findings": [], "counts": {}, "overrides": 0, "seconds": 0})
-            self.loops.store.save_state(state)
+        self.loops._run, self.loops.settle = run, settle
 
-        self.loops.settle, self.loops._run = settle, run
+    def checks(self, api, opts, state, now):
+        if self.die_next:
+            self.die_next = False
+            raise Death
+        if self.fail_next:
+            self.fail_next = False
+            raise Injected("a check raised")
+        return [], dict(state)
 
     def advance(self, by: dt.timedelta):
         self.true += by
         self.clock.at = self.true + self.offset
 
-    def held(self) -> set[dt.datetime]:
-        # in UTC: aware times in a repeated hour compare unequal across zones (PEP 495)
-        return {slot_instant(self.loops, k).astimezone(dt.UTC) for k in self.loops.store.state().get("slots") or {}}
+    def act(self, what):
+        try:
+            what()
+        except Death:
+            self.start()  # the Supervisor starts the process again, and its scheduler ticks at once
+            self.act(self.loops.tick)
+        except Injected:
+            pass  # a run that raised, as asked; it is on the page
+
+    def settled(self) -> bool:
+        tz = self.loops._tz
+        return tz is not None and tz.key == self.core.zone and min(self.true - self.changed, self.true - self.stepped, self.true - self.lost) >= SETTLED
 
     def tick(self):
-        before = self.held() if self.loops._tz is not None else None
-        self.loops.tick()
-        if before is None or self.loops._tz is None:
+        before, self.ticked = self.ticked, self.clock()
+        self.act(self.loops.tick)
+        if not self.settled():
             return
-        # every slot the add-on's zone and run_at place after the newest outcome it held, up to the latest, has one now
-        after, latest = self.held(), self.loops.latest_slot(self.clock())
-        if not before:
-            assert any(s >= latest for s in after), (latest, sorted(after))
-            return
-        newest, day = max(before), max(before).astimezone(self.loops.tz()).date()
-        while (slot := self.loops.slot_at(day)) <= latest:
-            assert slot <= newest or slot.astimezone(dt.UTC) in after, (slot, sorted(after))
-            day += dt.timedelta(days=1)
+        slot = model_latest(self.core.zone, self.run_at, self.clock())
+        key = slot.isoformat(timespec="seconds")
+        if before < slot and self.clock() - slot <= srv.SLOT_GRACE:
+            # its first tick inside the window: it runs, unless a nightly started within the span of true time
+            at = slot - self.offset
+            near = [r for r in self.runs if r["kind"] in ("nightly", "first") and r["slot"] != key and abs(r["true"] - at) < srv.COVER_SPAN]
+            assert near or any(r["slot"] == key and r["kind"] in ("nightly", "first") for r in self.runs), (key, self.runs[-3:])
+        # it has its outcome, unless it came before the 0.15.0 night kept at its own time, under that version's run_at
+        keys = sorted(self.loops.store.state().get("slots") or {})
+        assert key in keys or (self.seeded is not None and slot <= self.seeded), (key, keys)
 
     def step(self, kind, arg):
         if kind == "wait":
             self.advance(dt.timedelta(minutes=arg))
-        elif kind == "to_slot" and self.loops._tz is not None:
-            self.advance(max(dt.timedelta(0), self.loops.next_slot(self.clock()) - self.clock()) + dt.timedelta(minutes=arg))
+        elif kind == "to_slot":
+            tz = self.loops._tz.key if self.loops._tz else self.core.zone
+            day = self.clock().astimezone(ZoneInfo(tz)).date()
+            ahead = min(s for d in range(3) if (s := model_slot(tz, self.run_at, day + dt.timedelta(days=d))) > self.clock())
+            self.advance(ahead - self.clock() + dt.timedelta(minutes=arg))
         elif kind == "zone":
-            self.core.zone = arg
+            self.core.zone, self.changed = arg, self.true
         elif kind == "run_at":
             self.run_at = self.loops.options["run_at"] = arg
+            self.changed = self.true
         elif kind == "restart":
             self.start()
         elif kind == "lose":
-            names = {"state": ["state.json"], "state and latest": ["state.json", "latest.json"], "all three": ["state.json", "latest.json", "history.json"]}[arg]
-            for name in names:
-                if os.path.exists(os.path.join(self.dir, name)):
+            for name in {"state": ["state.json"], "state and latest": ["state.json", "latest.json"], "all three": ["state.json", "latest.json", "history.json"]}[arg]:
+                with contextlib.suppress(FileNotFoundError):
                     os.remove(os.path.join(self.dir, name))
-            self.events.append(("lost", arg == "all three"))
+            self.events.append(("lost",))
+            self.lost = self.true
         elif kind == "outage":
-            self.core.down = arg
+            self.core.down, self.changed = arg, self.true  # a zone read late is a change the model does not follow
         elif kind == "clock_step":
             self.offset += dt.timedelta(minutes=arg)
             self.clock.at = self.true + self.offset
-            if arg < 0:
-                self.events.append(("back",))
+            self.stepped = self.true
+            self.events.append(("back",) if arg < 0 else ("ahead", dt.timedelta(minutes=arg), self.true))
+        elif kind == "manual":
+            self.act(self.loops.run_once)
+        elif kind == "fail_next":
+            self.fail_next = True
+        elif kind == "die_next":
+            self.die_next = True
         self.tick()
 
 
 def check_world(w: World) -> None:
-    runs = [e for e in w.events if e[0] == "run"]
-    # no run starts outside a slot's window, but a never-existed store's first run
-    for _, _true, clock_at, slot, fresh in runs:
-        assert fresh or (slot is not None and dt.timedelta(0) <= clock_at - slot <= srv.SLOT_GRACE), (clock_at, slot)
-    # no two nightly runs within COVER_SPAN on the add-on's clock, unless it stepped back or every run time was lost between
-    for i, a in enumerate(w.events):
-        if a[0] != "run":
-            continue
-        for b in w.events[i + 1 :]:
-            if b[0] == "back" or (b[0] == "lost" and b[1]):
-                break
-            if b[0] == "run":
-                assert b[2] - a[2] >= srv.COVER_SPAN, (a, b)
-    # every slot gets one outcome: none settled twice while the ledger stood, and each slot judged has one
+    nightly = [r for r in w.runs if r["kind"] in ("nightly", "first")]
+    # each nightly starts inside the window of its slot, placed by the model in the zone and run_at the add-on knew
+    for r in nightly:
+        if r["kind"] == "nightly" and "clock" in r:
+            slot = model_latest(r["zone"], r["run_at"], r["clock"])
+            assert dt.timedelta(0) <= r["clock"] - slot <= srv.SLOT_GRACE and r["slot"] == slot.isoformat(timespec="seconds"), r
+    # no two nightly runs start within COVER_SPAN of true time, less the forward clock jumps between them
+    jumps = [(e[2], e[1]) for e in w.events if e[0] == "ahead"]
+    for i, a in enumerate(nightly):
+        for b in nightly[i + 1 :]:
+            slack = sum((by for t, by in jumps if a["true"] <= t <= b["true"]), dt.timedelta(0))
+            assert b["true"] - a["true"] >= srv.COVER_SPAN - slack, (a, b)
+    # each nightly's slot has the outcome the run ended with, unless the store was lost after it
+    slots = w.loops.store.state().get("slots") or {}
+    for r in nightly:
+        if r["slot"] in slots and "end" in r and not any(e[0] == "lost" for e in w.events[r["events"] :]):
+            assert slots[r["slot"]]["outcome"] == r["end"], (r, slots[r["slot"]])
+    # no slot is settled twice while its ledger stands
     seen: dict = {}
     for e in w.events:
         if e[0] in ("back", "lost"):
@@ -2393,22 +2522,36 @@ def check_world(w: World) -> None:
             seen[e[1]] = e[2]
 
 
-@settings(max_examples=150, deadline=None, database=None, derandomize=True, suppress_health_check=[HealthCheck.too_slow])
-@given(installed=st.booleans(), steps=st.lists(STEP, min_size=1, max_size=40))
-# finding 1 of the third review: a 03:30 UTC night that ran, then the zone corrected to Chicago at noon
-@example(installed=True, steps=[("zone", "UTC"), ("to_slot", 0), ("to_slot", 0), ("wait", 870), ("zone", "America/Chicago"), ("to_slot", 0)])
-def test_the_scheduler_gives_every_slot_one_outcome_and_never_runs_twice_in_the_span(installed, steps):
-    with tempfile.TemporaryDirectory() as d:
-        w = World(d, installed)
-        for kind, arg in steps:
-            w.step(kind, arg)
-        # the add-on stays up with Core answering until the last slot judged is past its grace
-        w.core.down = False
-        w.step("wait", 30)
+@settings(max_examples=300, deadline=None, database=None, derandomize=True, suppress_health_check=[HealthCheck.too_slow])
+@given(start=st.sampled_from(STARTS), installed=st.sampled_from(["fresh", "0.14", "0.15.0"]), run_at=st.sampled_from(RUN_ATS), steps=st.lists(STEP, min_size=1, max_size=40))
+# the third review: a 03:30 UTC night that ran, then the zone corrected to Chicago at noon
+@example(start=STARTS[3], installed="fresh", run_at="03:30", steps=[("zone", "UTC"), ("to_slot", 0), ("to_slot", 0), ("wait", 870), ("zone", "America/Chicago"), ("to_slot", 0)])
+# the fourth review: a manual run that 0.14 kept as its last run covered the next night
+@example(start=STARTS[0], installed="0.14", run_at="03:30", steps=[("to_slot", 0)])
+# the fourth review: a 0.15.0 night run at 01:00, upgraded under a 23:30 run_at, kept the next night from running
+@example(start=STARTS[0], installed="0.15.0", run_at="23:30", steps=[("to_slot", 0)])
+@example(start=STARTS[4], installed="0.15.0", run_at="23:30", steps=[("wait", 30)])
+# a 0.15.0 night at 01:00 covers a 20:00 run_at 19 hours later
+@example(start=STARTS[0], installed="0.15.0", run_at="20:00", steps=[("to_slot", 0)])
+# the fourth review: the clock stepped back an hour after the night ran, which ran it again
+@example(start=STARTS[0], installed="0.15.0", run_at="03:30", steps=[("to_slot", 0), ("clock_step", -60), ("to_slot", 0)])
+# a manual run in the afternoon between two nights covers neither
+@example(start=STARTS[0], installed="fresh", run_at="03:30", steps=[("to_slot", 0), ("wait", 600), ("manual", 0), ("to_slot", 0)])
+# the clock stepped back six hours after the night ran, then a run_at that falls before the run's reading: covered
+@example(start=STARTS[0], installed="0.15.0", run_at="03:30", steps=[("to_slot", 0), ("clock_step", -360), ("run_at", "23:00"), ("to_slot", 0), ("to_slot", 0), ("to_slot", 0)])
+# nights through a spring-forward with the slot in the skipped hour, and through a fall-back with it in the repeated one
+@example(start=STARTS[0], installed="fresh", run_at="02:30", steps=[("to_slot", 0)] * 5)
+@example(start=STARTS[3], installed="fresh", run_at="01:30", steps=[("to_slot", 0)] * 5)
+def test_the_scheduler_keeps_to_its_reference_model(start, installed, run_at, steps):
+    with tempfile.TemporaryDirectory() as d, mock.patch.object(srv.ov, "fetch_logbook", lambda *a: []):
+        w = World(d, start, installed, run_at)
+        with mock.patch.object(srv.checks, "run_all", w.checks):
+            for kind, arg in steps:
+                w.step(kind, arg)
+            # the add-on stays up with Core answering until the last slot judged is past its grace
+            w.core.down = False
+            w.step("wait", 30)
         check_world(w)
-        slots = w.loops.store.state().get("slots", {})
-        latest = w.loops.latest_slot(w.clock())
-        assert any(slot_instant(w.loops, k) >= latest for k in slots), (latest, sorted(slots))
 
 
 def test_a_run_at_moved_earlier_after_the_night_ran_judges_nothing_until_its_next_time(supervisor, tmp_path):
@@ -2446,3 +2589,146 @@ def test_a_ledger_from_0_15_0_kept_by_local_date_is_read_and_repeats_no_night(su
         loops.tick()
     assert made == ["2026-09-20"] and not kinds(loops)
     assert by_day(loops)["2026-09-19"] == {"outcome": "ran", "at": ran, "written": ran}
+
+
+# ------------------------------------------------------------------ round four: one run log is the only record of what ran
+
+
+@pytest.mark.parametrize("how", ["state lost after it", "a 0.14 state holding it"])
+def test_a_manual_run_never_covers_the_next_night(supervisor, tmp_path, how):
+    clock = Clock(local_at(3, 30, day=19))
+    loops = scheduled(supervisor, tmp_path, clock, last_run=local_at(3, 30, day=18))
+    loops.tick()
+    clock.at = local_at(14, 0, day=19)
+    loops.run_once()  # POST /api/run: not the nightly
+    if how == "state lost after it":
+        (tmp_path / "state.json").unlink()  # rebuilt from latest.json, which holds the manual run
+    else:
+        loops.store.save_state({"last_run": clock().isoformat(timespec="seconds")})
+    made = runs_spied(loops)
+    clock.at = local_at(3, 30, day=20)
+    loops.tick()
+    assert made == ["2026-09-20"], kinds(loops)
+
+
+def test_a_0_15_0_ledger_upgraded_under_a_later_run_at_keeps_each_night_at_its_own_time(supervisor, tmp_path):
+    clock = Clock(local_at(23, 30, day=19))
+    loops = scheduled(supervisor, tmp_path, clock, run_at="23:30")
+    ran = local_at(1, 0, day=19).isoformat(timespec="seconds")  # 0.15.0 ran the 19th at 01:00, its run_at then
+    loops.store.save_state({"last_run": ran, "slots": {"2026-09-19": {"outcome": "ran", "at": ran, "written": ran}}})
+    made = runs_spied(loops)
+    loops.tick()
+    # the 19th's 23:30 comes 22.5 hours after the 01:00 run: it runs, not 46.5 hours later
+    assert made == ["2026-09-19"], kinds(loops)
+
+
+def test_a_clock_stepped_back_after_the_night_ran_does_not_run_it_again(supervisor, tmp_path):
+    clock = Clock(local_at(3, 30, day=20))
+    loops = scheduled(supervisor, tmp_path, clock, last_run=local_at(3, 30, day=19))
+    made = runs_spied(loops)
+    for at in (local_at(3, 30, day=20), local_at(2, 30, day=20), local_at(3, 30, day=20), local_at(3, 35, day=20)):
+        clock.at = at  # NTP steps the clock back an hour after the run
+        loops.tick()
+    assert made == ["2026-09-20"], kinds(loops)
+
+
+def test_the_collector_is_built_once_whatever_thread_asks_first(tmp_path, monkeypatch):
+    meet = threading.Barrier(2, timeout=1)
+
+    class Slow(srv.col.Collector):
+        def __init__(self, *a):
+            with contextlib.suppress(threading.BrokenBarrierError):
+                meet.wait()  # both threads inside the build at once, when nothing keeps the second out
+            super().__init__(*a)
+
+    monkeypatch.setattr(srv.col, "Collector", Slow)
+    loops = srv.Loops(options(), str(tmp_path), api=ZoneOnly())
+    got = []
+    threads = [threading.Thread(target=lambda: got.append(loops.collector)) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(got) == 2 and got[0] is got[1] is loops.collector
+
+
+@pytest.mark.parametrize("end", ["failed", "interrupted"])
+def test_a_night_that_did_not_finish_keeps_its_outcome_when_the_clock_steps_back(supervisor, tmp_path, monkeypatch, end):
+    clock = Clock(local_at(3, 30))
+    loops = scheduled(supervisor, tmp_path, clock, last_run=local_at(3, 30, day=19))
+
+    def stop(now):
+        raise ZeroDivisionError if end == "failed" else Crash
+
+    monkeypatch.setattr(srv.Loops, "loop4", lambda self, now: stop(now))
+    with contextlib.suppress(ZeroDivisionError, Crash):
+        loops.tick()
+    loops = scheduled(supervisor, tmp_path, clock)  # a restart, as after a process that died
+    loops.tick()
+    assert by_day(loops)["2026-09-20"]["outcome"] == end
+    # the clock steps back an hour, and reaches the slot again
+    for at in (local_at(2, 30), local_at(3, 30), local_at(3, 35)):
+        clock.at = at
+        loops.tick()
+    assert runs_made(loops) == 0 and by_day(loops)["2026-09-20"]["outcome"] == end and kinds(loops) == [end]
+
+
+GOOD_RUN = local_at(13, 0, day=19)
+BAD_RUN_LINES = {
+    "a list": b"[]",
+    "a number": b"0",
+    "a string": b'""',
+    "a start that is a number": b'{"started": 5, "kind": "nightly"}',
+    "a start without an offset": b'{"started": "2026-09-19T13:00:00", "kind": "nightly"}',
+    "no start": b'{"kind": "nightly"}',
+    "a clock reading that is not a time": json.dumps({"started": GOOD_RUN.isoformat(), "kind": "nightly", "clock_read": "x"}).encode(),
+    "a torn line": b'{"started": "2026-09-1',
+    "bytes that are not text": b"\xff\xfe\x00",
+}
+
+
+@pytest.mark.parametrize("line", list(BAD_RUN_LINES.values()), ids=list(BAD_RUN_LINES))
+def test_a_run_log_line_that_cannot_be_read_is_passed_over_and_the_rest_still_cover(supervisor, tmp_path, line):
+    clock = Clock(local_at(14, 0, day=19))
+    loops = scheduled(supervisor, tmp_path, clock)
+    ran = local_at(3, 30, day=19).isoformat(timespec="seconds")
+    # a 0.15.0 ledger, so the upgrade reads the log too, and a nightly at 13:00 the log holds between bad lines
+    loops.store.save_state({"last_run": ran, "slots": {"2026-09-19": {"outcome": "ran", "at": ran, "written": ran}}})
+    good = json.dumps({"started": GOOD_RUN.isoformat(timespec="seconds"), "kind": "nightly", "slot": None}).encode()
+    (tmp_path / srv.RUN_LOG).write_bytes(line + b"\n" + good + b"\n" + line)
+    made = runs_spied(loops)
+    for at in (local_at(14, 0, day=19), local_at(3, 30, day=20), local_at(3, 30, day=21)):
+        clock.at = at
+        loops.tick()
+    # the 20th comes 14.5 hours after the run at 13:00: covered; the 21st runs
+    assert made == ["2026-09-21"] and kinds(loops) == ["covered"]
+
+
+@pytest.mark.parametrize(("run_at", "made", "missed"), [("23:30", ["2026-09-19", "2026-09-20"], ["interrupted"]), ("20:00", ["2026-09-20"], ["interrupted", "covered"])])
+def test_a_0_15_0_run_that_did_not_finish_is_placed_at_its_own_start(supervisor, tmp_path, run_at, made, missed):
+    clock = Clock(local_at(10, 0, day=19))
+    loops = scheduled(supervisor, tmp_path, clock, run_at=run_at)
+    before = local_at(1, 0, day=18).isoformat(timespec="seconds")
+    started = local_at(1, 0, day=19).isoformat(timespec="seconds")
+    # 0.15.0 at 01:00 ran the 18th and died running the 19th, each named by local date; the update sets a new run_at
+    loops.store.save_state({"last_run": before, "slots": {"2026-09-18": {"outcome": "ran", "at": before, "written": before}}, "running": {"started": started, "slot": "2026-09-19"}})
+    runs = runs_spied(loops)
+    hh, mm = map(int, run_at.split(":"))
+    for at in (local_at(10, 0, day=19), local_at(hh, mm, day=19), local_at(hh, mm, day=20)):
+        clock.at = at
+        loops.tick()
+    # the run that died is the 19th's 01:00 night, interrupted, and covers what is within 20 hours of it: 20:00, not 23:30
+    assert loops.store.state()["slots"][loops.slot_key(local_at(1, 0, day=19))]["outcome"] == "interrupted"
+    assert runs == made and kinds(loops) == missed
+
+
+def test_the_run_log_keeps_its_newest_lines(supervisor, tmp_path):
+    clock = Clock(local_at(3, 30))
+    loops = scheduled(supervisor, tmp_path, clock, last_run=local_at(3, 30, day=19))
+    first = local_at(3, 30, day=19) - dt.timedelta(days=srv.RUN_LOG_KEPT)
+    lines = [{"started": (first + dt.timedelta(days=n)).isoformat(timespec="seconds"), "kind": "manual", "slot": None} for n in range(srv.RUN_LOG_KEPT + 5)]
+    (tmp_path / srv.RUN_LOG).write_text("".join(json.dumps(e) + "\n" for e in lines))
+    loops.tick()
+    kept = [json.loads(line) for line in (tmp_path / srv.RUN_LOG).read_text().splitlines()]
+    # pruned to the newest RUN_LOG_KEPT when read, then the night's own line
+    assert len(kept) == srv.RUN_LOG_KEPT + 1 and kept[0] == lines[5] and kept[-1]["kind"] == "nightly"
