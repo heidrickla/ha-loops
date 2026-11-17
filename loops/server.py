@@ -58,6 +58,8 @@ SWEEP_JOURNAL = "backup_sweep.jsonl"
 TICK_SECONDS = 30
 # How many slot outcomes the ledger keeps, and how many missed nights and unfinished runs the page lists.
 SLOTS_KEPT = 60
+# A manual-action collector not connected this long is a warning in the nightly run; a Core restart is shorter.
+COLLECTOR_DOWN_WARN = dt.timedelta(minutes=10)
 MISSED_KEPT = 30
 # The Supervisor (the ingress gateway) and Core on the Supervisor network.
 FIXED_PEERS = ("172.30.32.1", "172.30.32.2")
@@ -312,8 +314,6 @@ class Loops:
         self._tz_read = dt.datetime.min.replace(tzinfo=dt.UTC)
         self._zone_error: str | None = None
         self._collector: col.Collector | None = None
-        # Why the collector last stopped with an error; the nightly run reports it while the collector is not connected.
-        self._collector_error: str | None = None
         self._first_tried = False
         self.socket = lambda: hass_ws.CoreSocket(os.environ.get("SUPERVISOR_TOKEN", ""))
 
@@ -367,13 +367,14 @@ class Loops:
                     LOG.info("collector setup recovered")
                     last_error = None
                 backoff = 10
-                collector.run(stop, self.socket)
+                collector.run(stop, self.socket, self.now)
                 if stop.is_set():
                     break
                 raise RuntimeError("collector exited")
             except Exception as err:
                 error = f"{type(err).__name__}: {err}"
-                self._collector_error = error
+                if self._collector is not None:
+                    self._collector.failed(error, self.now())
                 if error != last_error:
                     LOG.warning("collector setup failed: %s", error)
                     last_error = error
@@ -415,9 +416,10 @@ class Loops:
         except Exception as err:
             return [checks.finding("manual_actions", "warn", f"action record unreadable: {type(err).__name__}: {err}")]
         out = []
-        if self._collector_error and not self.collector.connected_since:
-            # A collector that keeps failing records nothing; whatever the cause, the night says so.
-            out.append(checks.finding("manual_actions", "warn", f"manual-action collector not recording: {self._collector_error}"))
+        c = self.collector
+        if c.error and not c.connected_since and c.failing_since and now - dt.datetime.fromisoformat(c.failing_since) >= COLLECTOR_DOWN_WARN:
+            # the collector's own state: the current cause, since it last lost its connection
+            out.append(checks.finding("manual_actions", "warn", f"manual-action collector not recording since {c.failing_since}: {c.error}"))
         title = f"manual actions: {s['complete_days']} complete days of {s['needed_days']}, {s['supported']} actions"
         if "hour_bucket" in s:
             hb = s["hour_bucket"]
@@ -813,7 +815,7 @@ def make_handler(loops: Loops, fixed_peers: tuple[str, ...] = FIXED_PEERS):
                 c = loops.collector
                 score = next((f["value"] for f in (loops.store.latest() or {}).get("findings", []) if f["check"] == "manual_actions"), None)
                 today = loops.now().astimezone(loops.tz()).date().isoformat()
-                doc = {"connected_since": c.connected_since, "today": c.today(today), "gaps": c.gaps()[-50:], "score": score}
+                doc = {"connected_since": c.connected_since, "error": c.error, "failing_since": c.failing_since, "today": c.today(today), "gaps": c.gaps()[-50:], "score": score}
                 self._send(200, json.dumps(doc).encode(), "application/json")
             elif path == "/api/network.json":
                 self._send(200, json.dumps(loops.store.state().get("network")).encode(), "application/json")

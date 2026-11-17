@@ -79,6 +79,9 @@ class Collector:
             os.makedirs(os.path.join(data_dir, sub), exist_ok=True)
         self.lock = threading.Lock()
         self.connected_since: str | None = None
+        # The collector's health: why it is not recording now, and since when; both clear when it connects.
+        self.error: str | None = None
+        self.failing_since: str | None = None
 
     def _day(self, at: dt.datetime) -> str:
         return at.astimezone(self.tz).date().isoformat()
@@ -144,6 +147,12 @@ class Collector:
             return None
         return at if isinstance(at, str) else None
 
+    def failed(self, reason: str, at: dt.datetime) -> None:
+        """Not recording: the current cause, and the first failure since the collector was last connected."""
+        self.error = reason
+        if self.failing_since is None:
+            self.failing_since = at.isoformat(timespec="seconds")
+
     def run(self, stop: threading.Event, connect, now=lambda: dt.datetime.now(dt.UTC)) -> None:
         """Subscribe and record until stopped; reconnect with backoff, writing each gap. The gap of a
         restart runs from the last heartbeat before it, so time the add-on was not running counts."""
@@ -156,6 +165,7 @@ class Collector:
                     up = now()
                     self.gap(down_since, up.isoformat(timespec="seconds"), reason)
                     self.connected_since, backoff, beat = up.isoformat(timespec="seconds"), 5, up
+                    self.error = self.failing_since = None
                     self.alive(up)
                     for event in ws.events(sub):
                         self.record(event)
@@ -165,9 +175,12 @@ class Collector:
                             beat = t
                         if stop.is_set():
                             break
+                    if not stop.is_set():
+                        raise ConnectionError("the event stream ended")
             except Exception as err:  # the gap is the record of it
                 reason = f"{type(err).__name__}: {err}"[:200]
                 LOG.warning("collector disconnected: %s", reason)
+                self.failed(reason, now())
             down_since, self.connected_since = self.last_alive() or now().isoformat(timespec="seconds"), None
             if stop.wait(backoff):
                 break

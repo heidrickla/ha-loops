@@ -432,7 +432,7 @@ def test_collector_setup_retries_core_until_it_starts(tmp_path, monkeypatch, cap
     stop.wait = lambda seconds: waits.append(seconds) or original_wait(0)
     started = []
 
-    def run(collector, passed_stop, connect):
+    def run(collector, passed_stop, connect, now=None):
         started.append((collector.tz.key, passed_stop, connect))
         stop.set()
 
@@ -1876,14 +1876,74 @@ def test_a_heartbeat_file_that_cannot_be_read_does_not_stop_the_collector(tmp_pa
     assert asked, "the collector never asked Core for the event stream"
 
 
-def test_a_collector_that_keeps_failing_is_a_warning_in_the_nightly_run(tmp_path, monkeypatch):
-    loops = srv.Loops(options(), str(tmp_path), api=ZoneOnly())
-    monkeypatch.setattr(srv.col.Collector, "run", lambda self, stop, connect: (_ for _ in ()).throw(OSError("read-only file system")))
-    loops.run_collector(stop_after(2))
-    out = loops.loop4(NOW)
-    assert [f["severity"] for f in out] == ["warn", "info"] and out[0]["title"] == "manual-action collector not recording: OSError: read-only file system"
-    loops.collector.connected_since = NOW.isoformat()  # connected again: nothing to report
-    assert [f["severity"] for f in loops.loop4(NOW)] == ["info"]
+class SteppedStop:
+    """The collector's stop event on a fake clock: each wait moves the clock on by what it was asked."""
+
+    def __init__(self, clock: Clock, until: dt.datetime):
+        self.clock, self.until, self.stopped = clock, until, False
+
+    def is_set(self) -> bool:
+        return self.stopped or self.clock.at >= self.until
+
+    def set(self) -> None:
+        self.stopped = True
+
+    def wait(self, seconds: float) -> bool:
+        self.clock.at += dt.timedelta(seconds=seconds)
+        return self.is_set()
+
+
+def test_a_collector_whose_every_connect_fails_warns_with_the_current_cause_and_clears_on_reconnect(tmp_path):
+    clock = Clock(NOW)
+    loops = srv.Loops(options(), str(tmp_path), api=ZoneOnly(), now=clock)
+    stop = SteppedStop(clock, NOW + dt.timedelta(hours=2))
+    seen = []
+
+    class Refused:
+        def __enter__(self):
+            # Core restarting at first, then refusing: the warning names what fails now
+            raise (OSError("Core restarting") if clock.at < NOW + dt.timedelta(minutes=10) else ConnectionRefusedError("refused"))
+
+        def __exit__(self, *a):
+            return False
+
+    class Up:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def subscribe(self, kind):
+            return 1
+
+        def events(self, sub):
+            seen.append(loops.loop4(clock()))
+            stop.set()
+            return iter(())
+
+    def socket():
+        if clock.at < NOW + dt.timedelta(minutes=30):
+            return Refused()
+        seen.append(loops.loop4(clock()))
+        return Up()
+
+    loops.socket = socket
+    loops.run_collector(stop)
+    failing, connected = seen[-2], seen[-1]
+    assert [f["severity"] for f in failing] == ["warn", "info"], failing
+    assert failing[0]["title"].startswith("manual-action collector not recording since") and failing[0]["title"].endswith("ConnectionRefusedError: refused")
+    assert [f["severity"] for f in connected] == ["info"], connected
+
+
+def test_a_collector_down_a_moment_is_no_warning(tmp_path):
+    clock = Clock(NOW)
+    loops = srv.Loops(options(), str(tmp_path), api=ZoneOnly(), now=clock)
+    loops.collector.failed("OSError: Core restarting", clock())
+    clock.at += dt.timedelta(minutes=2)
+    assert [f["severity"] for f in loops.loop4(clock())] == ["info"]
+    clock.at += srv.COLLECTOR_DOWN_WARN
+    assert [f["severity"] for f in loops.loop4(clock())] == ["warn", "info"]
 
 
 LOUD_FILES = {
@@ -2070,3 +2130,40 @@ def test_a_store_rebuilt_from_the_run_history_records_the_nights_since_its_last_
     loops.tick()
     late = [m for m in loops.store.state()["missed"] if m["kind"] == "late"]
     assert made == [] and len(late) == 1 and late[0]["count"] == 3, late
+
+
+def test_a_collector_that_reconnects_counts_its_next_failure_from_that_failure(tmp_path):
+    clock = Clock(NOW)
+    c = srv.col.Collector(str(tmp_path), CHICAGO)
+    stop = SteppedStop(clock, NOW + dt.timedelta(hours=2))
+    dropped, connected = [], []
+
+    class Down:
+        def __enter__(self):
+            if dropped:
+                stop.set()
+            raise OSError("Core restarting")
+
+        def __exit__(self, *a):
+            return False
+
+    class Up:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def subscribe(self, kind):
+            return 1
+
+        def events(self, sub):
+            connected.append((c.error, c.failing_since))
+            clock.at += dt.timedelta(minutes=30)
+            dropped.append(clock())
+            raise ConnectionResetError("reset")
+
+    sockets = iter([Down(), Up()])
+    c.run(stop, lambda: next(sockets, Down()), clock)
+    assert connected == [(None, None)]  # connected: nothing is failing
+    assert c.failing_since == dropped[0].isoformat(timespec="seconds") and c.error == "OSError: Core restarting"
