@@ -310,3 +310,24 @@ def test_a_supervisor_list_without_slugs_stops_the_sweep_before_any_delete(super
     loops.socket = socket_over(ws)
     assert loops.backup_sweep(NOW)[0]["title"] == "Backup sweep failed: KeyError: 'slug'"
     assert deletes(ws) == []
+
+
+# ------------------------------------------------------------------ the keep rules at their boundaries
+
+SECOND = 1 / 86400
+
+
+@pytest.mark.parametrize(("days_old", "removed"), [(3 - 60 * SECOND, False), (3 - SECOND, False), (3, True), (3 + SECOND, True)], ids=["a minute under", "a second under", "exactly", "a second over"])
+def test_a_backup_is_removed_only_once_it_is_the_full_number_of_days_old(days_old, removed):
+    p = backups.plan(info([STORE[0], backup("b", "pre-b", days_old)]), 3, NOW)
+    assert ids(p["remove"]) == (["b"] if removed else [])
+
+
+@pytest.mark.parametrize(
+    ("days_old", "fresh"),
+    [(2, True), (2 + 60 * SECOND, False), (2 + 6 * 60 * SECOND, False), (0, True), (-60 * SECOND, False)],
+    ids=["two days", "a minute over", "six minutes over", "now", "a minute ahead"],
+)
+def test_the_fresh_automatic_backup_rule_holds_at_its_edges(days_old, fresh):
+    p = backups.plan(info([backup("a", "Automatic backup", days_old, OFFSITE, automatic=True), backup("old", "pre-x", 10)]), 3, NOW)
+    assert (p["refused"] is None) == fresh, p["refused"]

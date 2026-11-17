@@ -43,8 +43,9 @@ def _agents(backup: dict) -> dict:
     return agents
 
 
-def _read(backup: dict, now: dt.datetime) -> dict:
-    """The fields the sweep decides on, or ValueError naming what is unreadable."""
+def _read(backup: dict, now: dt.datetime) -> tuple[dict, dt.timedelta]:
+    """The row the plan shows and the backup's exact age, which the rules decide on (the row's `age_days` is rounded
+    for reading), or ValueError naming what is unreadable."""
     if not isinstance(backup.get("backup_id"), str) or not backup["backup_id"]:
         raise ValueError("no backup id")
     try:
@@ -52,7 +53,7 @@ def _read(backup: dict, now: dt.datetime) -> dict:
     except (KeyError, TypeError, ValueError) as err:
         raise ValueError(f"date unreadable ({err})") from None
     agents = _agents(backup)
-    return {
+    row = {
         "backup_id": backup["backup_id"],
         "name": str(backup.get("name") or ""),
         "date": backup["date"],
@@ -61,16 +62,17 @@ def _read(backup: dict, now: dt.datetime) -> dict:
         "agents": sorted(agents),
         "automatic": backup.get("with_automatic_settings") is True,
     }
+    return row, now - when
 
 
-def _keep_reason(row: dict, days: int) -> str | None:
+def _keep_reason(row: dict, age: dt.timedelta, days: int) -> str | None:
     if row["automatic"]:
         return "automatic"
     if row["agents"] != [LOCAL]:
         return "a copy off the VM"
     if row["name"].strip().lower().startswith(KEEP_PREFIX):
         return "keep- name"
-    if row["age_days"] < days:
+    if age < dt.timedelta(days=days):
         return f"under {days} days old"
     return None
 
@@ -78,18 +80,21 @@ def _keep_reason(row: dict, days: int) -> str | None:
 def plan(info: dict, days: int, now: dt.datetime) -> dict:
     """What the sweep removes from Core's `backup/info` reply, what it keeps and why, and the reason
     it removes nothing when there is one. Pure: reads nothing, removes nothing."""
-    remove, kept = [], []
+    remove, kept, fresh = [], [], False
     for backup in info["backups"]:
         try:
-            row = _read(backup, now)
+            row, age = _read(backup, now)
         except ValueError as err:
             kept.append({"backup_id": backup.get("backup_id"), "name": backup.get("name"), "date": backup.get("date"), "reason": f"unreadable: {err}"})
             continue
-        reason = _keep_reason(row, days)
+        reason = _keep_reason(row, age, days)
         row["reason"] = reason or f"over {days} days old"
-        (kept if reason else remove).append(row)
-    remove.sort(key=lambda r: -r["age_days"])
-    fresh = [r for r in kept if r["reason"] == "automatic" and 0 <= r["age_days"] <= FRESH_AUTOMATIC_DAYS and set(r["agents"]) - {LOCAL}]
+        if reason:
+            kept.append(row)
+        else:
+            remove.append((age, row))
+        fresh = fresh or (row["automatic"] and dt.timedelta(0) <= age <= dt.timedelta(days=FRESH_AUTOMATIC_DAYS) and bool(set(row["agents"]) - {LOCAL}))
+    remove = [row for _age, row in sorted(remove, key=lambda r: r[0], reverse=True)]
     if info.get("agent_errors"):
         refused = "backup locations failed to answer: " + ", ".join(sorted(info["agent_errors"]))
     elif not fresh:
