@@ -2433,3 +2433,16 @@ def test_a_first_run_at_start_covers_the_next_slot_within_the_span(supervisor, t
         loops.tick()
     # the run at start, 13.5 hours before the 20th's slot, covers it; the 21st's runs
     assert made == ["2026-09-19", "2026-09-21"] and kinds(loops) == ["covered"]
+
+
+def test_a_ledger_from_0_15_0_kept_by_local_date_is_read_and_repeats_no_night(supervisor, tmp_path):
+    clock = Clock(local_at(3, 31, day=19))
+    loops = scheduled(supervisor, tmp_path, clock)
+    ran = local_at(3, 30, day=19).isoformat(timespec="seconds")
+    loops.store.save_state({"last_run": ran, "slots": {"2026-09-19": {"outcome": "ran", "at": ran, "written": ran}}})
+    made = runs_spied(loops)
+    for at in (local_at(3, 31, day=19), local_at(3, 30, day=20)):
+        clock.at = at
+        loops.tick()
+    assert made == ["2026-09-20"] and not kinds(loops)
+    assert by_day(loops)["2026-09-19"] == {"outcome": "ran", "at": ran, "written": ran}
