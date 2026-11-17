@@ -21,7 +21,7 @@ from typing import ClassVar
 from zoneinfo import ZoneInfo
 
 import pytest
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "loops"))
@@ -2198,7 +2198,7 @@ def test_a_zone_corrected_from_utc_gives_the_same_outcome_whenever_it_is_saved(s
     _ran, at = drive(loops, clock, start, until, [(change, lambda: zone("America/Chicago"))])
     # the 03:30 UTC run covers Chicago's 03:30 of that day, six hours later: never late, never run twice
     assert [t.isoformat() for t in at] == ["2026-11-16T03:30:00+00:00", "2026-11-17T09:30:00+00:00"], at
-    assert kinds(loops) == ["covered"]
+    assert kinds(loops) == ["covered"] and "covered by the run at 2026-11-15 21:30" in loops.schedule()["missed"][-1]["detail"]
 
 
 def test_a_store_lost_at_a_restart_before_the_slot_runs_the_slot_when_core_answers_late(supervisor, tmp_path, zone, monkeypatch):
@@ -2323,8 +2323,24 @@ class World:
         self.true += by
         self.clock.at = self.true + self.offset
 
+    def held(self) -> set[dt.datetime]:
+        # in UTC: aware times in a repeated hour compare unequal across zones (PEP 495)
+        return {slot_instant(self.loops, k).astimezone(dt.UTC) for k in self.loops.store.state().get("slots") or {}}
+
     def tick(self):
+        before = self.held() if self.loops._tz is not None else None
         self.loops.tick()
+        if before is None or self.loops._tz is None:
+            return
+        # every slot the add-on's zone and run_at place after the newest outcome it held, up to the latest, has one now
+        after, latest = self.held(), self.loops.latest_slot(self.clock())
+        if not before:
+            assert any(s >= latest for s in after), (latest, sorted(after))
+            return
+        newest, day = max(before), max(before).astimezone(self.loops.tz()).date()
+        while (slot := self.loops.slot_at(day)) <= latest:
+            assert slot <= newest or slot.astimezone(dt.UTC) in after, (slot, sorted(after))
+            day += dt.timedelta(days=1)
 
     def step(self, kind, arg):
         if kind == "wait":
@@ -2377,8 +2393,10 @@ def check_world(w: World) -> None:
             seen[e[1]] = e[2]
 
 
-@settings(max_examples=150, deadline=None, database=None, suppress_health_check=[HealthCheck.too_slow])
+@settings(max_examples=150, deadline=None, database=None, derandomize=True, suppress_health_check=[HealthCheck.too_slow])
 @given(installed=st.booleans(), steps=st.lists(STEP, min_size=1, max_size=40))
+# finding 1 of the third review: a 03:30 UTC night that ran, then the zone corrected to Chicago at noon
+@example(installed=True, steps=[("zone", "UTC"), ("to_slot", 0), ("to_slot", 0), ("wait", 870), ("zone", "America/Chicago"), ("to_slot", 0)])
 def test_the_scheduler_gives_every_slot_one_outcome_and_never_runs_twice_in_the_span(installed, steps):
     with tempfile.TemporaryDirectory() as d:
         w = World(d, installed)
@@ -2404,3 +2422,14 @@ def test_a_run_at_moved_earlier_after_the_night_ran_judges_nothing_until_its_nex
         loops.tick()
     # the 20th's 01:00 came before the change, when it was no slot: not judged; the 21st's runs, 21.5 hours on
     assert made == ["2026-09-21"] and not kinds(loops)
+
+
+def test_a_first_run_at_start_covers_the_next_slot_within_the_span(supervisor, tmp_path):
+    clock = Clock(local_at(14, 0, day=19))
+    loops = scheduled(supervisor, tmp_path, clock)
+    made = runs_spied(loops)
+    for at in (local_at(14, 0, day=19), local_at(3, 30, day=20), local_at(3, 30, day=21)):
+        clock.at = at
+        loops.tick()
+    # the run at start, 13.5 hours before the 20th's slot, covers it; the 21st's runs
+    assert made == ["2026-09-19", "2026-09-21"] and kinds(loops) == ["covered"]

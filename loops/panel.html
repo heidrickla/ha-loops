@@ -426,7 +426,7 @@ function renderFindings() {
   // a rebuild keeps the rows that were open open
   const open = new Set([...box.querySelectorAll("details[open]")].map((d) => d.dataset.key));
   clear(box);
-  // nights that did not run and runs that did not finish, newest first
+  // nights that did not run or a run covered, and runs that did not finish, newest first
   const missed = ((state.schedule || {}).missed || []).slice(-3).reverse();
   $("find-missed").textContent = missed.map((m) => dtf.full.format(new Date(m.at)) + ": " + m.detail).join(". ");
   const L = state.latest;
