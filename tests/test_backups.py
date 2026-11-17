@@ -383,3 +383,18 @@ def test_a_night_skipped_or_after_a_stopped_run_deletes_nothing_and_the_next_slo
     # the slot after runs once and sweeps once
     ran, _ = test_loops.drive(loops, clock, nxt + dt.timedelta(hours=20), nxt + dt.timedelta(days=1, hours=2), seed=False)
     assert ran == [(nxt + dt.timedelta(days=1)).date().isoformat()] and [c[0] for c in ws.calls].count("backup/info") == 1
+
+
+def test_a_removal_that_cannot_be_journaled_is_not_asked_and_those_made_are_still_named():
+    ws = FakeWs(STORE)
+    journal = []
+
+    def begun(row):
+        if journal:
+            raise OSError("no space left on device")
+        journal.append(row["backup_id"])
+
+    out = backups.sweep(ws, ws.slugs, 3, NOW, begun)
+    assert deletes(ws) == ["old2"] and [f["severity"] for f in out] == ["info", "warn"]
+    assert out[0]["title"].endswith(": addon_local_loops_0.13.2")
+    assert out[1]["detail"] == "pre-core-2026.11.0 (old1): not asked: the removal could not be journaled (OSError: no space left on device)"

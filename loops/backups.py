@@ -130,11 +130,20 @@ def sweep(ws, list_slugs, days: int, now: dt.datetime, begun=lambda row: None) -
     if p["refused"]:
         return [finding("backup_sweep", "warn", f"Backup sweep removed nothing: {p['refused']}", value=p)]
     before = set(list_slugs())
+    halted = None
     for row in p["remove"]:
         if row["backup_id"] not in before:
             row["outcome"] = "not in the Supervisor's list"
             continue
-        begun(row)
+        if halted is None:
+            try:
+                begun(row)
+            except Exception as err:
+                # no removal without its journal line; those already made are still confirmed and named
+                halted = f"not asked: the removal could not be journaled ({type(err).__name__}: {err})"
+        if halted is not None:
+            row["outcome"] = halted
+            continue
         row["outcome"] = _delete(ws, row["backup_id"])
     try:
         after = set(list_slugs())
