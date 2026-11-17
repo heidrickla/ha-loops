@@ -23,7 +23,7 @@ from checks import finding
 LOCAL = "hassio.local"
 KEEP_PREFIX = "keep-"
 FRESH_AUTOMATIC_DAYS = 2
-# The dry run's days when `backup_sweep_days` is unset (Lewis, 2026-11-08: three days).
+# The dry run's days when `backup_sweep_days` is unset.
 DEFAULT_DAYS = 3
 TITLE_NAMES = 5
 
