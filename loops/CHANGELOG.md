@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.15.1
+
+- A store file the add-on cannot read (`state.json`, `latest.json` or `history.json` left empty, cut short or in a shape the scheduler cannot use) no longer stops the nightly run: until now every check raised and no night ran again. The file is kept as `<name>.unreadable-<time>` and read as empty, and the page says so. A state set aside starts again from the latest run record, so nothing runs in the middle of the day and the next night runs.
+- A change to Home Assistant's time zone reaches the nightly slot and the local days within 10 minutes; until now the zone read at start held until the add-on restarted. While Core does not answer, the zone last read stands.
+- The backup sweep decides a backup's age on its exact time: a backup a few minutes under `backup_sweep_days` was removed, and an automatic backup up to 7 minutes over two days old, or dated a few minutes ahead, counted as the recent off-site copy.
+- Each removal the sweep asks for is written to `/data/backup_sweep.jsonl` before it is asked; a run stopped partway names the backups its sweep had asked to remove on the page.
+
 ## 0.15.0
 
 - `run_at` is a wall time in Home Assistant's time zone, read from Core's `/config`, not in the add-on process's zone. The process does not get the container's `TZ`, so earlier versions read `run_at` in UTC: `03:30` ran at 03:30 UTC. To keep the run at the time it has had, set `run_at` to that time in Home Assistant's zone before the update starts this version (03:30 UTC is 21:30 in America/Chicago in standard time); see Upgrading to 0.15.0 in the README. On a daylight-saving change the offset in force before the change places the slot: a `run_at` the change skips (02:30 on the spring change) runs at the instant it would have had, 03:30 daylight time, and one it repeats (01:30 on the autumn change) runs at its first occurrence, once. Until Core answers with the zone, the scheduler runs, settles and records nothing, and `next` in `/api/schedule.json` is null.
