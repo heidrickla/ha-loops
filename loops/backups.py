@@ -119,9 +119,10 @@ def _delete(ws, backup_id: str) -> str | None:
     return f"location errors: {', '.join(sorted(errors))}" if errors else None
 
 
-def sweep(ws, list_slugs, days: int, now: dt.datetime) -> list[dict]:
+def sweep(ws, list_slugs, days: int, now: dt.datetime, begun=lambda row: None) -> list[dict]:
     """Remove what `plan` selects, one `backup/delete` per id. `list_slugs` reads the slugs the
-    Supervisor lists (what `ha backups list` shows) and raises when it cannot. Returns findings: the
+    Supervisor lists (what `ha backups list` shows) and raises when it cannot. `begun` records each
+    removal before it is asked for, so a run stopped partway can still name it. Returns findings: the
     removals by name, and a warning naming every backup whose removal is not proven."""
     p = plan(ws.call("backup/info"), days, now)
     if not p["remove"]:
@@ -130,7 +131,11 @@ def sweep(ws, list_slugs, days: int, now: dt.datetime) -> list[dict]:
         return [finding("backup_sweep", "warn", f"Backup sweep removed nothing: {p['refused']}", value=p)]
     before = set(list_slugs())
     for row in p["remove"]:
-        row["outcome"] = "not in the Supervisor's list" if row["backup_id"] not in before else _delete(ws, row["backup_id"])
+        if row["backup_id"] not in before:
+            row["outcome"] = "not in the Supervisor's list"
+            continue
+        begun(row)
+        row["outcome"] = _delete(ws, row["backup_id"])
     try:
         after = set(list_slugs())
     except Exception as err:

@@ -312,7 +312,7 @@ def test_a_supervisor_list_without_slugs_stops_the_sweep_before_any_delete(super
     assert deletes(ws) == []
 
 
-# ------------------------------------------------------------------ the keep rules at their boundaries
+# ------------------------------------------------------------------ the keep rules at their boundaries, and a sweep stopped partway
 
 SECOND = 1 / 86400
 
@@ -331,3 +331,55 @@ def test_a_backup_is_removed_only_once_it_is_the_full_number_of_days_old(days_ol
 def test_the_fresh_automatic_backup_rule_holds_at_its_edges(days_old, fresh):
     p = backups.plan(info([backup("a", "Automatic backup", days_old, OFFSITE, automatic=True), backup("old", "pre-x", 10)]), 3, NOW)
     assert (p["refused"] is None) == fresh, p["refused"]
+
+
+class StopAt(FakeWs):
+    """A process stopped (BaseException, as a kill is) inside the nth delete."""
+
+    def __init__(self, store, nth):
+        super().__init__(store)
+        self.nth = nth
+
+    def call(self, kind, **kw):
+        if kind == "backup/delete" and len(deletes(self)) + 1 == self.nth:
+            self.calls.append((kind, kw))
+            raise test_loops.Crash
+        return super().call(kind, **kw)
+
+
+def test_a_sweep_stopped_partway_names_what_it_had_begun_removing(supervisor, tmp_path):
+    ws = StopAt(STORE, nth=2)
+    loops = srv.Loops(options(backup_sweep_days=3, notify_target=""), str(tmp_path), api=checks.Api("test-token", base=supervisor), now=lambda: NOW)
+    loops.socket = socket_over(ws)
+    loops.backup_slugs = ws.slugs
+    with pytest.raises(test_loops.Crash):
+        loops.run_once()
+    assert ws.slugs().count("old2") == 0 and "old1" in ws.slugs()
+    again = srv.Loops(options(backup_sweep_days=3, notify_target=""), str(tmp_path), api=checks.Api("test-token", base=supervisor), now=lambda: NOW)
+    with again.exclusive():
+        pass
+    (note,) = again.store.state()["missed"]
+    assert note["kind"] == "interrupted"
+    assert "addon_local_loops_0.13.2 (old2)" in note["detail"] and "pre-core-2026.11.0 (old1)" in note["detail"], note["detail"]
+
+
+def test_a_night_skipped_or_after_a_stopped_run_deletes_nothing_and_the_next_slot_sweeps_once(supervisor, tmp_path):
+    ws = FakeWs(STORE)
+    start = NOW - dt.timedelta(hours=8)
+    clock = test_loops.Clock(start)
+    loops = srv.Loops(options(backup_sweep_days=3, notify_target="", run_at="09:30"), str(tmp_path), api=checks.Api("test-token", base=supervisor), now=clock)
+    loops.socket = socket_over(ws)
+    loops.backup_slugs = ws.slugs
+    zone = test_loops.ha_zone()
+    slot = dt.datetime.combine(NOW.astimezone(zone).date(), dt.time(9, 30), zone)
+    # a pause over the slot, then a wake: the night is recorded late, nothing is deleted
+    ran, _ = test_loops.drive(loops, clock, start, slot + dt.timedelta(minutes=40), [(slot - dt.timedelta(hours=2), test_loops.to(clock, slot + dt.timedelta(minutes=30)))])
+    assert ran == [] and ws.calls == [] and test_loops.kinds(loops) == ["late"]
+    # a run left running at the next slot: recorded, not resumed, nothing deleted
+    nxt = slot + dt.timedelta(days=1)
+    loops.store.save_state({**loops.store.state(), "running": {"started": nxt.isoformat(timespec="seconds"), "slot": nxt.date().isoformat()}})
+    ran, _ = test_loops.drive(loops, clock, nxt + dt.timedelta(minutes=2), nxt + dt.timedelta(hours=1), seed=False)
+    assert ran == [] and ws.calls == []
+    # the slot after runs once and sweeps once
+    ran, _ = test_loops.drive(loops, clock, nxt + dt.timedelta(hours=20), nxt + dt.timedelta(days=1, hours=2), seed=False)
+    assert ran == [(nxt + dt.timedelta(days=1)).date().isoformat()] and [c[0] for c in ws.calls].count("backup/info") == 1

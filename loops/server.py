@@ -50,6 +50,8 @@ LOG = logging.getLogger("loops")
 SLOT_GRACE = dt.timedelta(minutes=10)
 # Home Assistant's zone is read again this often, so a zone changed in Home Assistant reaches the slot and the days.
 ZONE_REFRESH = dt.timedelta(minutes=10)
+# The backup sweep's removals, one line each, written before each is asked for.
+SWEEP_JOURNAL = "backup_sweep.jsonl"
 # The scheduler looks at the clock this often, far inside SLOT_GRACE, so no slot waits on a long sleep.
 TICK_SECONDS = 30
 # How many slot outcomes the ledger keeps, and how many missed nights and unfinished runs the page lists.
@@ -329,11 +331,34 @@ class Loops:
         days = int(self.options.get("backup_sweep_days") or 0)
         if not days:
             return []
+        run = now.isoformat(timespec="seconds")
         try:
             with self.socket() as ws:
-                return backups.sweep(ws, self.backup_slugs, days, now)
+                return backups.sweep(ws, self.backup_slugs, days, now, lambda row: self.journal_removal(run, row))
         except Exception as err:
             return [checks.finding("backup_sweep", "warn", f"Backup sweep failed: {type(err).__name__}: {err}")]
+
+    def journal_removal(self, run: str, row: dict) -> None:
+        """A line per removal, written before Core is asked: the run's own record is written only when the run ends,
+        so a run stopped partway names what it removed from here."""
+        with open(os.path.join(self.data_dir, SWEEP_JOURNAL), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"run": run, "backup_id": row["backup_id"], "name": row["name"], "date": row["date"]}) + "\n")
+
+    def removals_asked(self, run: str) -> list[dict]:
+        """The removals the run that started at `run` asked for; a line that cannot be read is passed over."""
+        path = os.path.join(self.data_dir, SWEEP_JOURNAL)
+        if not os.path.exists(path):
+            return []
+        out = []
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(entry, dict) and entry.get("run") == run:
+                    out.append(entry)
+        return out
 
     def backup_slugs(self) -> list[str]:
         """The slugs the Supervisor lists; a reply without the list raises rather than reading as empty."""
@@ -411,6 +436,9 @@ class Loops:
                 self.note(state, "summary_lost", run["started"], f"the run that started {run['started']} was saved, but its summary was not sent")
         else:
             detail = f"the run that started {run['started']} {why}"
+            asked = self.removals_asked(run["started"])
+            if asked:
+                detail += "; its backup sweep had asked to remove " + ", ".join(f"{e.get('name')} ({e.get('backup_id')})" for e in asked) + ", which may be gone"
             LOG.warning(detail)
             if run.get("slot"):
                 self.settle(state, run["slot"], kind, run["started"])
