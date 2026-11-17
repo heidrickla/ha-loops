@@ -77,17 +77,75 @@ def load_options(path: str) -> dict:
     return doc if isinstance(doc, dict) else {}
 
 
-class Store:
-    def __init__(self, data_dir: str):
-        self.dir = data_dir
-        os.makedirs(os.path.join(data_dir, "findings"), exist_ok=True)
+def _aware(value) -> dt.datetime:
+    when = dt.datetime.fromisoformat(value)
+    if when.tzinfo is None:
+        raise ValueError(f"{value} has no offset")
+    return when
 
-    def _read(self, name: str, default):
+
+def state_shape(doc) -> None:
+    """Raise unless the scheduler's fields are in the shape it reads them: the last run, the ledger, the running mark
+    and the page's lines. The checks' own keys are theirs, each read under its own guard."""
+    if not isinstance(doc, dict):
+        raise TypeError("not an object")
+    if doc.get("last_run") is not None:
+        _aware(doc["last_run"])
+    for day, entry in (doc.get("slots") or {}).items():
+        dt.date.fromisoformat(day)
+        _aware(entry["at"])
+        if entry.get("written") is not None:
+            _aware(entry["written"])
+    running = doc.get("running")
+    if running is not None and not isinstance(running["started"], str):
+        raise TypeError("running mark without its start")
+    missed = doc.get("missed", [])
+    if not isinstance(missed, list) or not all(isinstance(m, dict) for m in missed):
+        raise TypeError("missed is not a list of lines")
+
+
+def history_shape(doc) -> None:
+    if not isinstance(doc, list) or not all(isinstance(r, dict) and isinstance(r["ran_at"], str) for r in doc):
+        raise TypeError("not a list of runs")
+
+
+def latest_shape(doc) -> None:
+    if not isinstance(doc, dict) or not isinstance(doc["ran_at"], str):
+        raise TypeError("not a run record")
+
+
+class Store:
+    """The run record and the state. A file that cannot be read in the shape its reader needs is set aside under a
+    name of its own and read as absent, with a line on the page, so it never stops the scheduler or a run."""
+
+    def __init__(self, data_dir: str, now=None):
+        self.dir = data_dir
+        self.now = now or (lambda: dt.datetime.now(dt.UTC))
+        os.makedirs(os.path.join(data_dir, "findings"), exist_ok=True)
+        # Lines about files set aside, written with the next state; reentrant because rebuilding the state reads latest.json.
+        self._aside: list[dict] = []
+        self._mend = threading.RLock()
+
+    def _read(self, name: str, default, shape, rebuild=None):
         path = os.path.join(self.dir, name)
-        if not os.path.exists(path):
-            return default
-        with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
+        with self._mend:
+            if not os.path.exists(path):
+                return default
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    doc = json.load(fh)
+                shape(doc)
+                return doc
+            except (ValueError, TypeError, KeyError, AttributeError) as err:
+                why = f"{type(err).__name__}: {err}"[:200]
+            at = self.now().astimezone(dt.UTC)
+            aside = f"{name}.unreadable-{at:%Y%m%dT%H%M%SZ}"
+            os.replace(path, os.path.join(self.dir, aside))
+            detail = f"{name} could not be read ({why}); it is kept as {aside} and read as empty"
+            LOG.warning(detail)
+            stamp = at.isoformat(timespec="seconds")
+            self._aside.append({"kind": "unreadable", "at": stamp, "recorded": stamp, "detail": detail})
+            return rebuild() if rebuild else default
 
     def _write(self, name: str, doc) -> None:
         path = os.path.join(self.dir, name)
@@ -97,16 +155,28 @@ class Store:
         os.replace(tmp, path)
 
     def state(self) -> dict:
-        return self._read("state.json", {})
+        return self._read("state.json", {}, state_shape, self._rebuilt_state)
 
-    def save_state(self, state: dict) -> None:
-        self._write("state.json", state)
+    def _rebuilt_state(self) -> dict:
+        """A state set aside starts again from the run record: its last run seeds the ledger, as an upgrade from 0.14
+        does, so the day goes on without a run and the next slot runs."""
+        latest = self.latest()
+        return self.save_state({"last_run": latest["ran_at"]} if latest else {})
+
+    def save_state(self, state: dict) -> dict:
+        """Write the state with the lines about files set aside since the last write; return what was written."""
+        with self._mend:
+            if self._aside:
+                state = {**state, "missed": [*state.get("missed", []), *self._aside][-MISSED_KEPT:]}
+            self._write("state.json", state)
+            self._aside = []
+            return state
 
     def latest(self) -> dict | None:
-        return self._read("latest.json", None)
+        return self._read("latest.json", None, latest_shape)
 
     def history(self) -> list[dict]:
-        return self._read("history.json", [])
+        return self._read("history.json", [], history_shape)
 
     def save_run(self, run: dict) -> None:
         self._write(os.path.join("findings", f"{run['ran_at'][:10]}.json"), run)
@@ -125,10 +195,10 @@ class Store:
 class Loops:
     def __init__(self, options: dict, data_dir: str, api: checks.Api | None = None, now=None):
         self.options = options
-        self.store = Store(data_dir)
+        self.now = now or (lambda: dt.datetime.now(dt.UTC))
+        self.store = Store(data_dir, self.now)
         self.corpus = ov.Corpus(data_dir)
         self.api = api or checks.Api(os.environ.get("SUPERVISOR_TOKEN", ""))
-        self.now = now or (lambda: dt.datetime.now(dt.UTC))
         self.lock = threading.Lock()
         self.controller = ctl.Controller(data_dir)
         self.data_dir = data_dir
@@ -339,8 +409,10 @@ class Loops:
         started = time.monotonic()
         now = self.now()
         state = self.ledgered(self.store.state(), now)
-        # The mark stays until the run is saved, so a start that finds it knows the run never finished.
-        self.store.save_state({**state, "running": {"started": now.isoformat(timespec="seconds"), "slot": slot_id}})
+        # The mark stays until the run is saved, so a start that finds it knows the run never finished. The run
+        # carries what was written, so a line about a file set aside since the last write is not lost at the commit.
+        marked = self.store.save_state({**state, "running": {"started": now.isoformat(timespec="seconds"), "slot": slot_id}})
+        state = {k: v for k, v in marked.items() if k != "running"}
         findings, new_state = checks.run_all(self.api, self.options, state, now)
         found: list[dict] = []
         fires = {}

@@ -1112,7 +1112,7 @@ def crash_at_the_commit(loops, monkeypatch):
     def save_state(state):
         if saved:
             raise Crash
-        real_state(state)
+        return real_state(state)
 
     monkeypatch.setattr(loops.store, "save_run", save_run)
     monkeypatch.setattr(loops.store, "save_state", save_state)
@@ -1700,3 +1700,83 @@ def test_the_upgrade_from_the_live_state(supervisor, tmp_path, zone, name, deplo
         local = t.astimezone(CHICAGO)
         assert local.date().isoformat() == slot_id and local.strftime("%H:%M") == "21:30", (slot_id, local)
     assert kinds(loops) == ["late"] * len(first_late)
+
+
+# ------------------------------------------------------------------ paths the nightly depends on: store files, the zone
+
+
+def bad_states() -> dict[str, bytes]:
+    """state.json as a crash, a full disk or a bug could leave it, each with a last run the night before."""
+    last = local_at(3, 30, day=18).isoformat(timespec="seconds")
+    shaped = {
+        "a list": [],
+        "a ledger entry without its time": {"last_run": last, "slots": {"2026-09-18": {"outcome": "ran"}}},
+        "a ledger key that is not a date": {"last_run": last, "slots": {"yesterday": {"outcome": "ran", "at": last}}},
+        "a ledger time without an offset": {"last_run": last, "slots": {"2026-09-18": {"outcome": "ran", "at": "2026-09-18T03:30:00"}}},
+        "a last run that is not a time": {"last_run": 5},
+        "a running mark that is not an object": {"last_run": last, "running": "x"},
+        "missed that is not a list": {"last_run": last, "missed": {"kind": "late"}},
+    }
+    return {"empty": b"", "truncated": b'{"last_run": "2026-09-', **{k: json.dumps(v).encode() for k, v in shaped.items()}}
+
+
+@pytest.mark.parametrize("content", list(bad_states().values()), ids=list(bad_states()))
+def test_a_state_that_cannot_be_read_is_set_aside_and_no_night_is_lost(supervisor, tmp_path, content):
+    clock = Clock(local_at(3, 30, day=19))
+    loops = scheduled(supervisor, tmp_path, clock, last_run=local_at(3, 30, day=18))
+    loops.tick()
+    assert runs_made(loops) == 1
+    (tmp_path / "state.json").write_bytes(content)
+    for hour in (9, 14, 20):  # the rest of the day: nothing runs, nothing raises
+        clock.at = local_at(hour, 0, day=19)
+        loops.tick()
+    assert runs_made(loops) == 1
+    sched = loops.schedule()
+    assert [m["kind"] for m in sched["missed"]] == ["unreadable"] and "state.json" in sched["missed"][0]["detail"]
+    aside = [p for p in tmp_path.iterdir() if p.name.startswith("state.json.unreadable-")]
+    assert len(aside) == 1 and aside[0].read_bytes() == content
+    clock.at = local_at(3, 30, day=20)
+    loops.tick()
+    state = loops.store.state()
+    assert runs_made(loops) == 2 and state["slots"]["2026-09-20"]["outcome"] == "ran" and kinds(loops) == ["unreadable"]
+
+
+def test_a_run_history_that_cannot_be_read_is_set_aside_and_the_night_runs(supervisor, tmp_path):
+    clock = Clock(local_at(3, 30, day=19))
+    loops = scheduled(supervisor, tmp_path, clock, last_run=local_at(3, 30, day=18))
+    loops.tick()
+    (tmp_path / "history.json").write_bytes(b'[{"ran_at": "2026-09-')
+    clock.at = local_at(3, 30, day=20)
+    loops.tick()
+    state = loops.store.state()
+    assert state["slots"]["2026-09-20"]["outcome"] == "ran" and "running" not in state
+    assert [h["ran_at"] for h in loops.store.history()] == [clock().isoformat(timespec="seconds")]
+    assert kinds(loops) == ["unreadable"] and "history.json" in state["missed"][0]["detail"]
+    assert len([p for p in tmp_path.iterdir() if p.name.startswith("history.json.unreadable-")]) == 1
+
+
+def test_a_run_record_that_cannot_be_read_after_a_crash_is_recorded_and_the_next_night_runs(supervisor, tmp_path):
+    started = local_at(3, 30, day=19)
+    clock = Clock(started + dt.timedelta(minutes=4))
+    loops = scheduled(supervisor, tmp_path, clock, last_run=local_at(3, 30, day=18))
+    loops.store.save_state({**loops.store.state(), "running": {"started": started.isoformat(timespec="seconds"), "slot": "2026-09-19"}})
+    (tmp_path / "latest.json").write_bytes(b"")
+    loops.tick()
+    assert runs_made(loops) == 0 and "running" not in loops.store.state()
+    assert sorted(kinds(loops)) == ["interrupted", "unreadable"]
+    clock.at = local_at(3, 30, day=20)
+    loops.tick()
+    assert runs_made(loops) == 1 and loops.store.state()["slots"]["2026-09-20"]["outcome"] == "ran"
+
+
+def test_a_run_record_the_page_could_not_read_is_on_the_page_after_the_night_runs(supervisor, tmp_path):
+    clock = Clock(local_at(3, 30, day=19))
+    loops = scheduled(supervisor, tmp_path, clock, last_run=local_at(3, 30, day=18))
+    loops.tick()
+    (tmp_path / "latest.json").write_bytes(b"{")
+    clock.at = local_at(14, 0, day=19)
+    assert loops.store.latest() is None  # the page asks for the latest run during the day
+    clock.at = local_at(3, 30, day=20)
+    loops.tick()  # the line written with the run's mark stays through the run's own commit
+    state = loops.store.state()
+    assert state["slots"]["2026-09-20"]["outcome"] == "ran" and kinds(loops) == ["unreadable"] and "latest.json" in state["missed"][0]["detail"]
