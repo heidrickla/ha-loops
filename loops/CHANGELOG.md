@@ -3,6 +3,8 @@
 ## 0.16.0
 
 - The add-on trusts the host clock, which syncs from NIST, and checks one thing: while the Supervisor reports `dt_synchronized` false, no nightly slot is run, settled or skipped (as when Home Assistant's zone is unknown), and the backup sweep removes nothing and says why in the run's findings. `/api/schedule.json` carries `clock`, the reason, or null. An unreadable Supervisor reply trusts the clock. Until now a sweep aged backups on whatever the clock read.
+- The backup sweep ages backups on a reading taken after its clock check, so a clock stepped during a manual run cannot age them on the run's start reading. The panel shows when runs wait for the clock, `clock` in `/api/schedule.json` is read live, a night skipped while the clock was held says so, and an unreadable Supervisor reply is logged as unreadable.
+- Override mining reads the logbook from the previous run (one day back when there is none within 30 hours), so the 25-hour night at the fall-back change loses no hour.
 
 ## 0.15.1
 

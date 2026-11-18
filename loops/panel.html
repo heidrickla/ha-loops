@@ -429,6 +429,8 @@ function renderFindings() {
   // nights that did not run or a run covered, and runs that did not finish, newest first
   const missed = ((state.schedule || {}).missed || []).slice(-3).reverse();
   $("find-missed").textContent = missed.map((m) => dtf.full.format(new Date(m.at)) + ": " + m.detail).join(". ");
+  const clock = (state.schedule || {}).clock;
+  if (clock) $("find-missed").textContent = "Nightly runs and the backup sweep are waiting: " + clock + (missed.length ? ". " + $("find-missed").textContent : "");
   const L = state.latest;
   if (!L) { box.appendChild(html("div", "No run yet.", "empty")); return; }
   $("find-sub").textContent = "The run of " + dtf.full.format(new Date(L.ran_at)) + ".";

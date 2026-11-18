@@ -198,6 +198,18 @@ def read_lines(path: str) -> list[dict]:
     return out
 
 
+def logbook_since(state: dict, now: dt.datetime) -> dt.datetime:
+    """Where override mining starts: the previous run, so a 25-hour night at a daylight saving change loses no hour,
+    or one day back when there is no previous run within 30 hours before now."""
+    try:
+        last = dt.datetime.fromisoformat(state["last_run"])
+    except (KeyError, TypeError, ValueError):
+        return now - dt.timedelta(days=1)
+    if last.tzinfo is None or not dt.timedelta(0) < now - last <= dt.timedelta(hours=30):
+        return now - dt.timedelta(days=1)
+    return last
+
+
 class Store:
     """The run record and the state, written atomically and durably. A file that cannot be read in the shape its
     reader needs is set aside under a name of its own and read as absent, with a line on the page kept on disk until a
@@ -329,6 +341,8 @@ class Loops:
         self._collector_lock = threading.Lock()
         self._first_tried = False
         self._clock_reason: str | None = None
+        self._clock_read = "synced"
+        self._clock_held_since: dt.datetime | None = None
         self.socket = lambda: hass_ws.CoreSocket(os.environ.get("SUPERVISOR_TOKEN", ""))
 
     def tz(self) -> ZoneInfo:
@@ -353,13 +367,17 @@ class Loops:
             synced = self.api.get("/host/info").get("dt_synchronized")
         except Exception:
             synced = None
-        reason = "the host clock is not synced (Supervisor dt_synchronized false)" if synced is False else None
-        if reason != self._clock_reason:
-            if reason:
+        read = "unsynced" if synced is False else "synced" if synced is True else "unreadable"
+        reason = "the host clock is not synced (Supervisor dt_synchronized false)" if read == "unsynced" else None
+        if read != self._clock_read:
+            if read == "unsynced":
                 LOG.warning("nightly runs and the backup sweep wait: %s", reason)
+            elif read == "unreadable":
+                LOG.info("the Supervisor's clock state could not be read; the clock is trusted")
             else:
-                LOG.info("the host clock is synced again")
-            self._clock_reason = reason
+                LOG.info("the host clock is synced")
+            self._clock_read = read
+        self._clock_reason = reason
         return reason
 
     def zone_known(self) -> bool:
@@ -475,6 +493,8 @@ class Loops:
             return []
         if reason := self.clock_unsynced():
             return [checks.finding("backup_sweep", "warn", f"Backup sweep skipped, nothing removed: {reason}")]
+        # the ages come from a reading taken after the check: a run's own reading is from its start
+        now = self.now()
         run = now.isoformat(timespec="seconds")
         try:
             with self.socket() as ws:
@@ -658,7 +678,7 @@ class Loops:
         found: list[dict] = []
         fires = {}
         try:
-            rows = ov.fetch_logbook(self.api, now - dt.timedelta(days=1), now)
+            rows = ov.fetch_logbook(self.api, logbook_since(state, now), now)
             found = ov.find_overrides(rows, int(self.options.get("override_window_s") or 300))
             fires = ov.automation_fires(rows)
             self.corpus.append(found)
@@ -784,6 +804,8 @@ class Loops:
             detail = f"the {first_slot:%Y-%m-%d %H:%M} run was skipped: this check came {int((now - first_slot).total_seconds() // 60)} minutes after it, {over}"
         else:
             detail = f"{count} nightly runs were skipped, {first_slot:%Y-%m-%d} to {last_slot:%Y-%m-%d}: this check came after each one's time, {over}"
+        if self._clock_held_since is not None:
+            detail += f"; the host clock was reported not synced from {self._clock_held_since:%Y-%m-%d %H:%M} UTC"
         LOG.warning(detail)
         self.note(state, "late", first_slot.isoformat(timespec="seconds"), detail, to=last_slot.isoformat(timespec="seconds"), count=count)
 
@@ -811,7 +833,8 @@ class Loops:
         and every other slot is recorded as skipped. So what happens does not depend on when a zone or `run_at` change
         is made, and no two nightly runs fall within COVER_SPAN. The store is read first, so a lost store is found when
         the add-on starts, not when Core answers. A busy lock, or Core not answering with Home Assistant's zone, leaves
-        the judging for a later tick: nothing is run, settled or written until a slot can be placed."""
+        the judging for a later tick, and so does a clock the Supervisor reports unsynced: nothing is run, settled or
+        skipped until a slot can be placed (a lost store may still be rebuilt from the run log first)."""
         now = self.now()
         raw = self.store.state()
         if not self.zone_known():
@@ -819,8 +842,9 @@ class Loops:
         state = self.ledgered(raw, now)
         if not (self.first_run_due(state) or self.due(now, state) or state["slots"] != raw.get("slots")):
             return
-        # an unsynced clock places no slot, like an unknown zone: nothing is run, settled or written
+        # an unsynced clock places no slot, like an unknown zone: nothing is run, settled or skipped
         if self.clock_unsynced():
+            self._clock_held_since = self._clock_held_since or now
             return
         with self.exclusive() as held:
             if not held:
@@ -849,6 +873,7 @@ class Loops:
                 self.skip(state, late, now)
             if state["slots"] != raw.get("slots") or state.get("missed") != raw.get("missed"):
                 self.store.save_state(state)
+            self._clock_held_since = None
             if run is not None:
                 self._first_tried = self._first_tried or first
                 self._run(self.slot_key(run), "first" if first else "nightly")
@@ -867,7 +892,7 @@ class Loops:
             # no zone, no slot: the page still gets what did not run
             "next": self.next_slot(self.now()).isoformat(timespec="seconds") if self.zone_known() else None,
             "running": self.lock.locked(),
-            "clock": self._clock_reason,
+            "clock": self.clock_unsynced(),
             "last_run": state.get("last_run"),
             # a notice about a store file set aside shows before a state write carries it
             "missed": [*missed, *(n for n in self.store.notices() if n not in missed)],

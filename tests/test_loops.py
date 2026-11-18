@@ -1724,6 +1724,54 @@ def test_a_tick_while_the_clock_is_not_synced_runs_settles_and_skips_nothing(sup
     assert loops.schedule()["clock"] is None
 
 
+def test_the_clock_state_is_read_live_and_a_held_night_says_the_clock_held_it(supervisor, tmp_path, zone, monkeypatch, caplog):
+    zone("America/Chicago")
+    slot = dt.datetime(2026, 11, 11, 21, 30, tzinfo=CHICAGO).astimezone(dt.UTC)
+    clock = Clock(slot - dt.timedelta(minutes=1))
+    loops = scheduled(supervisor, tmp_path, clock, run_at="21:30")
+    loops.store.save_state({"last_run": "2026-11-11T03:30:00+00:00"})
+    unsynced = {"disk_used": 44.0, "disk_total": 50.0, "dt_synchronized": False}
+    monkeypatch.setitem(SUPERVISOR, "/host/info", unsynced)
+    # read live: no tick has run yet
+    assert "not synced" in loops.schedule()["clock"]
+    for minute in range(0, 30, 5):
+        clock.at = slot + dt.timedelta(minutes=minute)
+        loops.tick()
+    monkeypatch.setitem(SUPERVISOR, "/host/info", {**unsynced, "dt_synchronized": True})
+    assert loops.schedule()["clock"] is None
+    clock.at = slot + dt.timedelta(minutes=30)
+    loops.tick()
+    state = loops.store.state()
+    assert by_day(loops, state)["2026-11-11"]["outcome"] == "late"
+    assert "host clock was reported not synced" in state["missed"][-1]["detail"]
+    # an unreadable reply is said as unreadable, not as synced
+    monkeypatch.setitem(SUPERVISOR, "/host/info", {**unsynced})
+    loops.schedule()
+    monkeypatch.setitem(SUPERVISOR, "/host/info", None)
+    with caplog.at_level("INFO", logger="loops"):
+        loops.schedule()
+    assert any("could not be read" in r.getMessage() for r in caplog.records)
+    assert not any("synced again" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("last_run", "now", "hours"),
+    [
+        ("2026-11-01T02:30:00+00:00", "2026-11-02T03:30:00+00:00", 25),  # 21:30 CDT to 21:30 CST across the fall-back
+        ("2026-11-02T03:30:00+00:00", "2026-11-03T03:30:00+00:00", 24),
+        (None, "2026-11-03T03:30:00+00:00", 24),
+        ("2026-10-20T03:30:00+00:00", "2026-11-03T03:30:00+00:00", 24),  # no recent run: one day
+        ("2026-11-04T03:30:00+00:00", "2026-11-03T03:30:00+00:00", 24),  # a last run ahead of the clock: one day
+    ],
+)
+def test_the_logbook_window_starts_at_the_previous_run(last_run, now, hours):
+    """Override mining reads from the previous run, so a 25-hour night at the fall-back change loses no hour; with no
+    recent run it reads one day."""
+    at = dt.datetime.fromisoformat(now)
+    since = srv.logbook_since({"last_run": last_run} if last_run else {}, at)
+    assert at - since == dt.timedelta(hours=hours)
+
+
 UPGRADES = [
     # deploy time (Chicago wall time), last_run as 0.14 left it, slot ids the first tick runs, slot ids it records late
     ("10:00, the morning after the live run", (2026, 11, 11, 10, 0), "2026-11-11T03:30:00+00:00", [], []),

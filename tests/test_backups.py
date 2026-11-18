@@ -412,3 +412,27 @@ def test_the_sweep_deletes_nothing_while_the_supervisor_says_the_clock_is_not_sy
     assert len(found) == 1 and found[0]["severity"] == "warn" and "not synced" in found[0]["title"]
     monkeypatch.setitem(test_loops.SUPERVISOR, "/host/info", {"disk_used": 44.0, "disk_total": 50.0, "dt_synchronized": True})
     assert on.backup_sweep(NOW)[0]["title"].startswith("Backup sweep removed 2 over 3 days old")
+
+
+def test_the_sweep_ages_backups_on_a_reading_taken_after_its_clock_check(supervisor, tmp_path, monkeypatch):
+    """A manual run takes its reading at its start; a clock stepped right during the run must not age backups on the
+    old reading. 12 hours ahead, the stale reading would remove a backup that is not yet 3 days old."""
+    ws = FakeWs(STORE)
+    on = srv.Loops(options(backup_sweep_days=3), str(tmp_path / "on"), api=checks.Api("test-token", base=supervisor), now=lambda: NOW)
+    on.socket = socket_over(ws)
+    on.backup_slugs = ws.slugs
+    stale = NOW + dt.timedelta(days=30)
+    on.backup_sweep(stale)
+    removed = [c[1]["backup_id"] for c in ws.calls if c[0] == "backup/delete"]
+    assert removed == ["old2", "old1"]
+
+
+def test_a_manual_run_while_the_clock_is_not_synced_removes_no_backup(supervisor, tmp_path, monkeypatch):
+    ws = FakeWs(STORE)
+    on = srv.Loops(options(backup_sweep_days=3), str(tmp_path / "on"), api=checks.Api("test-token", base=supervisor), now=lambda: NOW)
+    on.socket = socket_over(ws)
+    on.backup_slugs = ws.slugs
+    monkeypatch.setitem(test_loops.SUPERVISOR, "/host/info", {"disk_used": 44.0, "disk_total": 50.0, "dt_synchronized": False})
+    run = on.run_once()
+    assert [c for c in ws.calls if c[0] == "backup/delete"] == []
+    assert any(f["check"] == "backup_sweep" and "not synced" in f["title"] for f in run["findings"])
