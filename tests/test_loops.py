@@ -1565,26 +1565,37 @@ def test_post_run_while_running_answers_409(supervisor, tmp_path):
 
 LOOPS_DIR = Path(__file__).resolve().parent.parent / "loops"
 CHICAGO = ZoneInfo("America/Chicago")
-DATE_RECEIVERS = ("datetime", "date")
+DATE_CLASSES = ("datetime", "date")
 
 
 def process_zone_reads(source: str) -> list[str]:
     """The calls in `source` that read the process's zone or make a naive time: `.astimezone()` with no zone, and
-    `datetime.now()`, `datetime.today()`, `date.today()`, `datetime.utcnow()` or `fromtimestamp(t)` with none."""
+    `now()`, `today()`, `utcnow()` or `fromtimestamp(t)` with none on the datetime module's `datetime` or `date`
+    class, however the module or class is imported or renamed."""
+    tree = ast.parse(source)
+    modules, classes = set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules |= {a.asname or a.name for a in node.names if a.name == "datetime"}
+        elif isinstance(node, ast.ImportFrom) and node.module == "datetime":
+            classes |= {a.asname or a.name for a in node.names if a.name in DATE_CLASSES}
 
-    def receiver(node: ast.expr) -> str | None:
-        return node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else None
+    def date_class(node: ast.expr) -> bool:
+        if isinstance(node, ast.Name):
+            return node.id in classes
+        return isinstance(node, ast.Attribute) and node.attr in DATE_CLASSES and isinstance(node.value, ast.Name) and node.value.id in modules
 
     found = []
-    for node in ast.walk(ast.parse(source)):
+    for node in ast.walk(tree):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
             continue
-        name, on, zoned = node.func.attr, receiver(node.func.value), bool(node.args) or bool(node.keywords)
+        name, zoned = node.func.attr, bool(node.args) or bool(node.keywords)
+        on_class = date_class(node.func.value)
         if (
             (name == "astimezone" and not zoned)
-            or (name in ("now", "today") and on in DATE_RECEIVERS and not zoned)
-            or (name == "utcnow" and on in DATE_RECEIVERS)
-            or (name == "fromtimestamp" and on in DATE_RECEIVERS and len(node.args) < 2 and not any(k.arg == "tz" for k in node.keywords))
+            or (name in ("now", "today") and on_class and not zoned)
+            or (name == "utcnow" and on_class)
+            or (name == "fromtimestamp" and on_class and len(node.args) < 2 and not any(k.arg == "tz" for k in node.keywords))
         ):
             found.append(f"line {node.lineno}: {ast.unparse(node)}")
     return found
@@ -1600,8 +1611,14 @@ def test_the_source_check_sees_a_call_and_not_a_comment_or_a_string():
         "c = dt.date.today()\n"
         "d = dt.datetime.fromtimestamp(0)\n"
         "ok = (now.astimezone(tz), dt.datetime.now(dt.UTC), self.now(), dt.datetime.fromtimestamp(0, dt.UTC))\n"
+        "from datetime import datetime as Stamp, date\n"
+        "import datetime as when\n"
+        "e = Stamp.now()\n"
+        "f = date.today()\n"
+        "g = when.datetime.utcnow()\n"
+        "fine = (clock.now(), datetime.now(), Stamp.now(tz))\n"
     )
-    assert [f.split(":")[0] for f in process_zone_reads(sample)] == ["line 4", "line 5", "line 6", "line 7"]
+    assert [f.split(":")[0] for f in process_zone_reads(sample)] == ["line 4", "line 5", "line 6", "line 7", "line 11", "line 12", "line 13"]
 
 
 def test_no_add_on_code_reads_the_process_zone():
