@@ -1265,6 +1265,9 @@ SCENARIOS = [
     ("spring forward, a slot inside the gap", "America/Chicago", "02:30", (2026, 3, 7, 1), (2026, 3, 10, 5), "none"),
     ("fall back, a slot in the repeated hour", "America/Chicago", "01:30", (2026, 10, 31, 23), (2026, 11, 3, 5), "none"),
     ("fall back, 03:30", "America/Chicago", "03:30", (2026, 10, 31, 23), (2026, 11, 3, 5), "none"),
+    # the live run_at: 21:30 on the evenings around each change, 23 and 25 hours after the one before
+    ("spring forward, the live 21:30", "America/Chicago", "21:30", (2027, 3, 12, 20), (2027, 3, 16, 5), "none"),
+    ("fall back, the live 21:30", "America/Chicago", "21:30", (2026, 10, 30, 20), (2026, 11, 3, 5), "none"),
 ]
 
 
