@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.16.1
+
+- The scheduler places slots on a reading taken after its clock check. A clock that synced and stepped forward while the check waited could have its earlier reading used to judge the run log, so a start after that reading was rewritten to it.
+
 ## 0.16.0
 
 - The add-on trusts the host clock, which syncs from NIST, and checks one thing: while the Supervisor reports `dt_synchronized` false, no nightly slot is run, settled or skipped (as when Home Assistant's zone is unknown), and the backup sweep removes nothing and says why in the run's findings. `/api/schedule.json` carries `clock`, the reason, or null. An unreadable Supervisor reply trusts the clock. Until now a sweep aged backups on whatever the clock read.

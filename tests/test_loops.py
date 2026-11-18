@@ -1754,6 +1754,25 @@ def test_the_clock_state_is_read_live_and_a_held_night_says_the_clock_held_it(su
     assert not any("synced again" in r.getMessage() for r in caplog.records)
 
 
+def test_a_tick_places_slots_on_a_reading_taken_after_its_clock_check(supervisor, tmp_path, monkeypatch):
+    """The clock can sync and step forward while the check waits on the Supervisor: the run log is judged on a reading
+    taken after it, so a start the stale reading would call ahead is not clamped and rewritten."""
+    slot = local_at(3, 30, day=25)
+    clock = Clock(slot + dt.timedelta(seconds=30))
+    loops = scheduled(supervisor, tmp_path, clock)
+    loops.log_run(slot + dt.timedelta(minutes=1), "nightly", key_of(loops, "2026-09-25"))
+    loops.store.save_state({"last_run": (slot - dt.timedelta(days=1)).isoformat()})
+    before = (tmp_path / srv.RUN_LOG).read_bytes()
+
+    def synced_and_stepped():
+        clock.at = slot + dt.timedelta(minutes=10)
+
+    monkeypatch.setattr(loops, "clock_unsynced", synced_and_stepped)
+    loops.tick()
+    assert (tmp_path / srv.RUN_LOG).read_bytes() == before
+    assert runs_made(loops) == 0 and by_day(loops)["2026-09-25"]["outcome"] == "ran"
+
+
 @pytest.mark.parametrize(
     ("last_run", "now", "hours"),
     [
