@@ -1697,6 +1697,30 @@ def test_a_tick_while_core_does_not_answer_runs_settles_and_skips_nothing(superv
     assert loops.schedule()["next"] == "2026-11-12T21:30:00-06:00"
 
 
+def test_a_tick_while_the_clock_is_not_synced_runs_settles_and_skips_nothing(supervisor, tmp_path, zone, monkeypatch, caplog):
+    """The Supervisor's dt_synchronized false holds the nightly slot the way an unknown zone does; once synced, the
+    night runs if it is still within its grace."""
+    zone("America/Chicago")
+    slot = dt.datetime(2026, 11, 11, 21, 30, tzinfo=CHICAGO).astimezone(dt.UTC)
+    clock = Clock(slot - dt.timedelta(minutes=1))
+    loops = scheduled(supervisor, tmp_path, clock, run_at="21:30")
+    loops.store.save_state({"last_run": "2026-11-11T03:30:00+00:00"})
+    before = (tmp_path / "state.json").read_bytes()
+    monkeypatch.setitem(SUPERVISOR, "/host/info", {"disk_used": 44.0, "disk_total": 50.0, "dt_synchronized": False})
+    with caplog.at_level("WARNING", logger="loops"):
+        for minute in range(5):
+            clock.at = slot + dt.timedelta(minutes=minute)
+            loops.tick()
+            assert "not synced" in (loops.schedule()["clock"] or "")
+    assert (tmp_path / "state.json").read_bytes() == before and runs_made(loops) == 0
+    assert sum("not synced" in r.getMessage() for r in caplog.records) == 1
+    monkeypatch.setitem(SUPERVISOR, "/host/info", {"disk_used": 44.0, "disk_total": 50.0, "dt_synchronized": True})
+    clock.at = slot + dt.timedelta(minutes=5)
+    loops.tick()
+    assert runs_made(loops) == 1 and by_day(loops, loops.store.state())["2026-11-11"]["outcome"] == "ran"
+    assert loops.schedule()["clock"] is None
+
+
 UPGRADES = [
     # deploy time (Chicago wall time), last_run as 0.14 left it, slot ids the first tick runs, slot ids it records late
     ("10:00, the morning after the live run", (2026, 11, 11, 10, 0), "2026-11-11T03:30:00+00:00", [], []),

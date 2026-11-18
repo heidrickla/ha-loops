@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.16.0
+
+- The add-on trusts the host clock, which syncs from NIST, and checks one thing: while the Supervisor reports `dt_synchronized` false, no nightly slot is run, settled or skipped (as when Home Assistant's zone is unknown), and the backup sweep removes nothing and says why in the run's findings. `/api/schedule.json` carries `clock`, the reason, or null. An unreadable Supervisor reply trusts the clock. Until now a sweep aged backups on whatever the clock read.
+
 ## 0.15.1
 
 - A store file the add-on cannot read (`state.json`, `latest.json` or `history.json` left empty, cut short or in a shape the scheduler cannot use) no longer stops the nightly run: until now every check raised and no night ran again. The file is kept as `<name>.unreadable-<time>` and read as empty, and the page says so; that line is kept on disk until the state is next written, so a restart does not lose it. A state set aside or gone starts again from the last run the run record holds (`latest.json`, else the newest row of `history.json`), so nothing runs in the middle of the day and the next night runs. Only a store that never existed is a new install: when the add-on has run here (a run record, a run's findings or a file set aside) and no run time can be read, the slot before the loss was found counts as settled and every later one is judged. The store is read at every check, before Home Assistant's zone, so a loss at a restart is found then, not when Core answers: a restart at 03:20 with Core answering at 03:33 runs the 03:30 night. Until now a lost `state.json` ran the nightly checks and the backup sweep at the next tick, whatever the hour, and a state whose ledger was not an object (`[]`, `""`, `0`) stopped every tick. Every store write reaches the disk before it replaces the old file, so a power cut leaves the old file or the new one.

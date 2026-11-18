@@ -328,6 +328,7 @@ class Loops:
         # the HTTP, nightly and collector threads each ask for the collector; one builds it
         self._collector_lock = threading.Lock()
         self._first_tried = False
+        self._clock_reason: str | None = None
         self.socket = lambda: hass_ws.CoreSocket(os.environ.get("SUPERVISOR_TOKEN", ""))
 
     def tz(self) -> ZoneInfo:
@@ -344,6 +345,22 @@ class Loops:
         self._tz, self._tz_read = zone, self.now()
         if self._collector is not None:
             self._collector.tz = zone
+
+    def clock_unsynced(self) -> str | None:
+        """Why the clock cannot be trusted, or None. Only the Supervisor saying dt_synchronized false counts: the host
+        syncs from NIST through DHCP, so an unreadable reply trusts the clock. A change is logged once."""
+        try:
+            synced = self.api.get("/host/info").get("dt_synchronized")
+        except Exception:
+            synced = None
+        reason = "the host clock is not synced (Supervisor dt_synchronized false)" if synced is False else None
+        if reason != self._clock_reason:
+            if reason:
+                LOG.warning("nightly runs and the backup sweep wait: %s", reason)
+            else:
+                LOG.info("the host clock is synced again")
+            self._clock_reason = reason
+        return reason
 
     def zone_known(self) -> bool:
         """Whether Home Assistant's zone is known, read again every ZONE_REFRESH: the zone can be changed in Home
@@ -456,6 +473,8 @@ class Loops:
         days = int(self.options.get("backup_sweep_days") or 0)
         if not days:
             return []
+        if reason := self.clock_unsynced():
+            return [checks.finding("backup_sweep", "warn", f"Backup sweep skipped, nothing removed: {reason}")]
         run = now.isoformat(timespec="seconds")
         try:
             with self.socket() as ws:
@@ -800,6 +819,9 @@ class Loops:
         state = self.ledgered(raw, now)
         if not (self.first_run_due(state) or self.due(now, state) or state["slots"] != raw.get("slots")):
             return
+        # an unsynced clock places no slot, like an unknown zone: nothing is run, settled or written
+        if self.clock_unsynced():
+            return
         with self.exclusive() as held:
             if not held:
                 return
@@ -845,6 +867,7 @@ class Loops:
             # no zone, no slot: the page still gets what did not run
             "next": self.next_slot(self.now()).isoformat(timespec="seconds") if self.zone_known() else None,
             "running": self.lock.locked(),
+            "clock": self._clock_reason,
             "last_run": state.get("last_run"),
             # a notice about a store file set aside shows before a state write carries it
             "missed": [*missed, *(n for n in self.store.notices() if n not in missed)],

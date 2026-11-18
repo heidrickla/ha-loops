@@ -398,3 +398,17 @@ def test_a_removal_that_cannot_be_journaled_is_not_asked_and_those_made_are_stil
     assert deletes(ws) == ["old2"] and [f["severity"] for f in out] == ["info", "warn"]
     assert out[0]["title"].endswith(": addon_local_loops_0.13.2")
     assert out[1]["detail"] == "pre-core-2026.11.0 (old1): not asked: the removal could not be journaled (OSError: no space left on device)"
+
+
+def test_the_sweep_deletes_nothing_while_the_supervisor_says_the_clock_is_not_synced(supervisor, tmp_path, monkeypatch):
+    """A backup's age is read from the clock, so a clock the Supervisor reports unsynced removes nothing."""
+    ws = FakeWs(STORE)
+    on = srv.Loops(options(backup_sweep_days=3), str(tmp_path / "on"), api=checks.Api("test-token", base=supervisor), now=lambda: NOW)
+    on.socket = socket_over(ws)
+    on.backup_slugs = ws.slugs
+    monkeypatch.setitem(test_loops.SUPERVISOR, "/host/info", {"disk_used": 44.0, "disk_total": 50.0, "dt_synchronized": False})
+    found = on.backup_sweep(NOW)
+    assert [c for c in ws.calls if c[0] == "backup/delete"] == []
+    assert len(found) == 1 and found[0]["severity"] == "warn" and "not synced" in found[0]["title"]
+    monkeypatch.setitem(test_loops.SUPERVISOR, "/host/info", {"disk_used": 44.0, "disk_total": 50.0, "dt_synchronized": True})
+    assert on.backup_sweep(NOW)[0]["title"].startswith("Backup sweep removed 2 over 3 days old")
