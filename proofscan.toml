@@ -1,0 +1,15 @@
+[[q1.accepted_reading]]
+function = "loops/server.py::Loops.tick"
+provider = "clock"
+readings = 7
+reason = "the reading before the lock is a cheap due filter; slots are placed on the reading taken under the lock after clock_unsynced (0.16.1); the other five are Store.state's stamps, zone_known's refresh age and run_once's readings, each its own decision"
+
+[[q1.accepted_reading]]
+function = "loops/server.py::Loops.run_once"
+provider = "clock"
+readings = 4
+reason = "_run's reading stamps the run's start; the backup sweep reads again after its clock check so backups are aged on a checked reading (0.16.0 review finding 1); Store.state's two stamps are its own"
+
+[[q4.accepted_order]]
+site = "loops/server.py::Loops.tick"
+reason = "a lost store is rebuilt from the run log, stamping lost_at, before an unsynced clock stops the judging; documented in tick and accepted as low in the 0.16.0 review"
