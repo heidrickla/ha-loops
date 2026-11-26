@@ -43,7 +43,7 @@ import overrides as ov
 import page
 from zoneinfo import ZoneInfo
 
-VERSION = "0.16.1"
+VERSION = "0.17.0"
 LOG = logging.getLogger("loops")
 # A run more than this after its slot is skipped, not replayed: a restart or a paused VM must not
 # run the nightly checks in the middle of the day.
@@ -983,6 +983,8 @@ def make_handler(loops: Loops, fixed_peers: tuple[str, ...] = FIXED_PEERS):
                 self._send(200, json.dumps(loops.store.history()).encode(), "application/json")
             elif path in ("/", "/index.html"):
                 self._send(200, page.PANEL, "text/html; charset=utf-8")
+            elif path in page.ASSETS:
+                self._send(200, *page.ASSETS[path])
             else:
                 self._send(404, b"not found\n", "text/plain; charset=utf-8")
 

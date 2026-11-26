@@ -19,3 +19,10 @@ def test_the_image_copies_and_compiles_every_module():
 def test_the_image_copies_the_page():
     lines = (SRC / "Dockerfile").read_text(encoding="utf-8").splitlines()
     assert "COPY panel.html ./" in lines
+
+
+def test_the_image_copies_the_vendored_theme():
+    lines = (SRC / "Dockerfile").read_text(encoding="utf-8").splitlines()
+    assert "COPY airgap-theme ./airgap-theme" in lines
+    for name in ("theme.css", "theme.js"):
+        assert (SRC / "airgap-theme" / name).read_text(encoding="utf-8").startswith("/* airgap-theme 1.")

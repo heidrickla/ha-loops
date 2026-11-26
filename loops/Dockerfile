@@ -12,6 +12,7 @@ WORKDIR /opt/loops
 COPY server.py checks.py overrides.py page.py hass_ws.py controller.py collector.py network.py backups.py ./
 
 COPY panel.html ./
+COPY airgap-theme ./airgap-theme
 
 RUN python3 -m py_compile server.py checks.py overrides.py page.py hass_ws.py controller.py collector.py network.py backups.py
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.17.0
+
+- The Loops page wears the shared airgap theme (airgap-theme 1.0.0), vendored in `airgap-theme/` and served beside the page: its palette, cards, buttons, badges, pills and tables, the animated background, and the theme's light/dark toggle in place of the page's own. The charts read their colors from the theme, so they follow the toggle. The section links are now the theme's tabs, in the page flow rather than a fixed bar at the bottom on a phone.
+
 ## 0.16.1
 
 - The scheduler places slots on a reading taken after its clock check. A clock that synced and stepped forward while the check waited could have its earlier reading used to judge the run log, so a start after that reading was rewritten to it.

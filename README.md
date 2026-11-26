@@ -6,11 +6,11 @@ A Home Assistant add-on that checks the installation every night and keeps what 
 
 ![The redesigned Loops overview with severity counts and nightly findings](docs/images/dashboard-overview-preview.png)
 
-The redesigned overview, rendered from the committed panel with invented findings and run history.
+The overview in the shared airgap theme, rendered from the committed panel with invented findings.
 
 ![The redesigned Loops override ranking and energy charts](docs/images/dashboard-overrides-preview.png)
 
-Override and energy details use invented data. The [earlier findings screenshot](docs/images/findings.png) is retained for history.
+The override names are invented; the energy charts are drawn from one installation's measurements. The [earlier findings screenshot](docs/images/findings.png) is retained for history.
 
 ## Install
 
@@ -117,7 +117,8 @@ The order matters because the first start of 0.15.0 judges the nights at the `ru
 | `loops/collector.py` | loop 4: the manual-action record and its baseline score |
 | `loops/hass_ws.py` | Core's websocket API, standard library |
 | `loops/panel.html` | the ingress page: SVG charts drawn in the browser from the `/api` JSON, dark with a light toggle, no external assets |
-| `loops/page.py` | loads `panel.html` for the server |
+| `loops/page.py` | loads `panel.html` and the vendored theme for the server |
+| `loops/airgap-theme/` | the shared airgap theme (`theme.css`, `theme.js`), copied with `theme-sync copy` |
 | `tests/` | the suite against a fake Supervisor, the server end to end |
 
 ## Develop
@@ -127,6 +128,9 @@ The server is the Python standard library on the image's Python 3.12.
 ```
 python -m pytest -q tests
 python -m ruff check . && python -m ruff format --check .
+theme-sync check loops/airgap-theme
 ```
+
+`theme-sync` is built from the airgap-theme repository; `theme-sync copy loops/airgap-theme` updates the vendored copy.
 
 CI runs these with yamllint, shellcheck, the add-on linter and an image build for each architecture.
