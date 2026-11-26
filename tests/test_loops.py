@@ -734,13 +734,15 @@ def test_the_memory_review_line_survives_a_busy_night(supervisor, memory, tmp_pa
 
 class FakeCollector(BaseHTTPRequestHandler):
     runs: ClassVar[list] = []
+    status: ClassVar[object] = {"collection": "collecting from Cboe", "next_run": "2026-09-21T20:20:00Z"}
 
     def log_message(self, *a):
         pass
 
     def do_GET(self):
-        out = json.dumps(FakeCollector.runs).encode()
-        self.send_response(200 if self.path == "/runs" else 404)
+        body = {"/runs": FakeCollector.runs, "/status": FakeCollector.status}.get(self.path)
+        out = json.dumps(body).encode()
+        self.send_response(200 if self.path in ("/runs", "/status") else 404)
         self.send_header("Content-Length", str(len(out)))
         self.end_headers()
         self.wfile.write(out)
@@ -841,10 +843,32 @@ def test_an_unreadable_collector_is_could_not_look_and_empty_turns_it_off(superv
     assert checks.collector_url({}) == "" and checks.collector_url({"collector_url": ""}) == ""
     assert checks.options_collector("", NOW) == []
     [f] = checks.options_collector("http://127.0.0.1:9", NOW)
-    assert f["severity"] == "warn" and f["title"].startswith("Options collector: could not look")
+    assert f["severity"] == "warn" and f["title"] == "Options collector: collector state unknown"
     api = checks.Api("test-token", base=supervisor)
     findings, _ = checks.run_all(api, options(collector_url="http://127.0.0.1:9"), {}, NOW)
     assert [f["severity"] for f in findings if f["check"] == "options_collector"] == ["warn"]
+
+
+def test_a_disabled_collector_is_info_with_its_reason_and_no_missed_run(collector):
+    FakeCollector.runs = [crun("2026-09-17T20:20:03Z")]
+    FakeCollector.status = {"collection": "disabled: Cboe policy change", "next_run": None}
+    try:
+        [f] = checks.options_collector(collector, NOW)
+    finally:
+        FakeCollector.status = {"collection": "collecting from Cboe", "next_run": "2026-09-21T20:20:00Z"}
+    assert f["severity"] == "info" and f["title"] == "Options collector: collection disabled"
+    assert "Cboe policy change" in f["detail"]
+
+
+def test_an_unknown_or_missing_collection_state_is_a_warning_of_its_own(collector):
+    FakeCollector.runs = [crun(FRIDAY)]
+    try:
+        for status in ({"collection": "paused"}, {}, {"collection": None}, ["not", "an", "object"]):
+            FakeCollector.status = status
+            [f] = checks.options_collector(collector, NOW)
+            assert f["severity"] == "warn" and f["title"] == "Options collector: collector state unknown", status
+    finally:
+        FakeCollector.status = {"collection": "collecting from Cboe", "next_run": "2026-09-21T20:20:00Z"}
 
 
 def test_the_collector_line_survives_a_busy_night(supervisor, memory, collector, tmp_path):

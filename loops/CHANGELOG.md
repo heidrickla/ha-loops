@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.17.1
+
+- The options collector check reads the collector's `/status` `collection` first. Disabled ("disabled: <reason>") is a known state: an info line with the reason, no missed-run warning. Collecting keeps the missed-run check. A `/status` that cannot be read or holds another value is a warning, "collector state unknown". Until now a paused collector warned every weekday.
+
 ## 0.17.0
 
 - The Loops page wears the shared airgap theme (airgap-theme 1.0.0), vendored in `airgap-theme/` and served beside the page: its palette, cards, buttons, badges, pills and tables, the animated background, and the theme's light/dark toggle in place of the page's own. The charts read their colors from the theme, so they follow the toggle. The section links are now the theme's tabs, in the page flow rather than a fixed bar at the bottom on a phone.

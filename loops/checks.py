@@ -569,12 +569,36 @@ def _run_start(run: dict) -> dt.datetime:
     return dt.datetime.fromisoformat(run["started_at"]).astimezone(dt.UTC)
 
 
+COLLECTING = "collecting from Cboe"
+
+
+def _collection_state(url: str) -> tuple[str | None, str]:
+    """The collector's `/status` `collection`: ("disabled", reason), ("on", ""), or (None, why it is unknown)."""
+    try:
+        with urllib.request.urlopen(f"{url.rstrip('/')}/status", timeout=30) as resp:
+            collection = json.load(resp).get("collection")
+    except (OSError, ValueError, AttributeError) as err:
+        return None, f"{url}/status: {type(err).__name__}: {err}"
+    if collection == COLLECTING:
+        return "on", ""
+    if isinstance(collection, str) and (collection == "disabled" or collection.startswith("disabled:")):
+        return "disabled", collection.removeprefix("disabled").removeprefix(":").strip()
+    return None, f"{url}/status collection is {collection!r}"
+
+
 def options_collector(url: str, now: dt.datetime) -> list[dict]:
-    """The nightly options collector's weekday run, from its `/runs`. Warn when the most recent due run
-    is missing, aborted or failed on more than 5% of the symbols it tried, or the collector cannot be read.
-    A holiday run that only deduplicated is a good run. A day before the collector's first run is not due."""
+    """The nightly options collector's weekday run, from its `/runs`, once its `/status` `collection` says it
+    is collecting. Disabled is a known state: info with the reason, no run expected. An unreadable or unknown
+    state is a warning of its own. Warn when the most recent due run is missing, aborted or failed on more than
+    5% of the symbols it tried, or the runs cannot be read. A holiday run that only deduplicated is a good run.
+    A day before the collector's first run is not due."""
     if not url:
         return []
+    state, why = _collection_state(url)
+    if state is None:
+        return [finding("options_collector", "warn", "Options collector: collector state unknown", why, None)]
+    if state == "disabled":
+        return [finding("options_collector", "info", "Options collector: collection disabled", why, None)]
     due = collector_due(now)
     day = due.astimezone(ZoneInfo("America/New_York")).date().isoformat()
     try:
