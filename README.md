@@ -72,6 +72,7 @@ Only `run_at` and `notify_target` show in the form; the rest are under "Show unu
 | `memory_url` | empty | an agent-memory service whose nightly candidate review is reported |
 | `collector_url` | empty | a collector service whose `/runs` the nightly run reads to check its weekday run |
 | `api_peers` | empty | other add-ons' host names that may read the API and start a run, such as `a0d7b954-ssh` |
+| `heartbeat_url`, `heartbeat_token` | empty | a heartbeat receiver's ping URL for this job and its bearer token; each nightly run that finishes posts to the URL, one that raises posts to `<url>/fail` with the exception's type. Both set turns it on |
 
 The add-on reads the Supervisor with the `homeassistant` role: its reads are the `info` endpoints and the Core log, and it changes nothing in the Supervisor. The backup sweep removes backups through Home Assistant's own `backup/delete` websocket command.
 

@@ -89,7 +89,7 @@ def test_the_form_shows_two_options_and_every_option_is_described():
     schema = re.findall(r"^  (\w+):", text.split("\nschema:\n", 1)[1], re.M)
     described = re.findall(r"^  (\w+):$", (ROOT / "loops" / "translations" / "en.yaml").read_text(encoding="utf-8"), re.M)
     assert shown == ["run_at", "notify_target"]
-    assert set(schema) == set(described) and len(schema) == 27
+    assert set(schema) == set(described) and len(schema) == 29
 
 
 def test_no_value_from_one_home_is_shipped():

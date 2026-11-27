@@ -38,12 +38,13 @@ import checks
 import collector as col
 import controller as ctl
 import hass_ws
+import heartbeat as hb
 import network as nw
 import overrides as ov
 import page
 from zoneinfo import ZoneInfo
 
-VERSION = "0.17.2"
+VERSION = "0.18.0"
 LOG = logging.getLogger("loops")
 # A run more than this after its slot is skipped, not replayed: a restart or a paused VM must not
 # run the nightly checks in the middle of the day.
@@ -878,7 +879,22 @@ class Loops:
             self._clock_held_since = None
             if run is not None:
                 self._first_tried = self._first_tried or first
-                self._run(self.slot_key(run), "first" if first else "nightly")
+                kind = "first" if first else "nightly"
+                try:
+                    done = self._run(self.slot_key(run), kind)
+                except Exception as err:
+                    started = (self.store.state().get("running") or {}).get("started") or now.isoformat(timespec="seconds")
+                    self.heartbeat(started, f"the {kind} run raised {type(err).__name__}")
+                    raise
+                self.heartbeat(done["ran_at"])
+
+    def heartbeat(self, at: str, failure: str | None = None) -> None:
+        """Tell the heartbeat receiver how a scheduled run ended; one not delivered is a line on the page."""
+        lost = hb.ping(self.options, failure)
+        if lost:
+            state = self.store.state()
+            self.note(state, "heartbeat_lost", at, f"the heartbeat of the run that started {at} was not delivered: {lost}")
+            self.store.save_state(state)
 
     def first_run_due(self, state: dict) -> bool:
         """No run ever completed here (no last run in the state, no run record, findings or file set aside) and none

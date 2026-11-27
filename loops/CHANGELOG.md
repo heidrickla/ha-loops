@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.18.0
+
+- Optional heartbeat: `heartbeat_url` and `heartbeat_token` name a heartbeat receiver's ping URL for this job and its bearer token. Each nightly run (and the run at start of a new install) that finishes posts to the URL; one that raises posts to `<url>/fail` with the exception's type as the body. A manual run sends nothing, and without both options nothing is sent. A heartbeat that is not delivered never fails the run and is a line on the panel. The estate's receiver (estate-heartbeat) then reports a night that failed or never ran.
+
 ## 0.17.2
 
 - The image builds on Home Assistant's base 3.24 (Alpine 3.24, Python 3.14), pinned by its index digest, in place of base 3.21 (Python 3.12). The tests and lint target Python 3.14 to match.

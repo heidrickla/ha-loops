@@ -1555,6 +1555,91 @@ def test_a_summary_with_no_target_is_not_a_loss(supervisor, tmp_path):
     assert runs_made(loops) == 1 and not kinds(loops)
 
 
+HEARTBEAT_TOKEN = "hb-token-0123456789abcdef"
+
+
+class FakeReceiver(BaseHTTPRequestHandler):
+    """The heartbeat receiver: records each ping and answers `status`."""
+
+    pings: ClassVar[list] = []
+    status: ClassVar[int] = 200
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        FakeReceiver.pings.append((self.path, self.headers.get("Authorization"), self.rfile.read(length).decode()))
+        self.send_response(FakeReceiver.status)
+        self.send_header("Content-Length", "3")
+        self.end_headers()
+        self.wfile.write(b"ok\n")
+
+
+@pytest.fixture
+def receiver():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeReceiver)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    FakeReceiver.pings.clear()
+    FakeReceiver.status = 200
+    yield f"http://127.0.0.1:{server.server_address[1]}/ping/loops-nightly"
+    server.shutdown()
+
+
+def with_heartbeat(supervisor, tmp_path, clock, url, **extra) -> srv.Loops:
+    return scheduled(supervisor, tmp_path, clock, last_run=local_at(3, 30, day=19), **{"heartbeat_url": url, "heartbeat_token": HEARTBEAT_TOKEN, **extra})
+
+
+def test_a_nightly_that_finishes_pings_the_receiver_once(supervisor, tmp_path, receiver):
+    loops = with_heartbeat(supervisor, tmp_path, Clock(local_at(3, 30)), receiver)
+    loops.tick()
+    loops.tick()  # the slot is settled: no second run, no second ping
+    assert runs_made(loops) == 1 and not kinds(loops)
+    assert FakeReceiver.pings == [("/ping/loops-nightly", f"Bearer {HEARTBEAT_TOKEN}", "")]
+
+
+def test_a_nightly_that_raises_pings_fail_with_the_exception_type(supervisor, tmp_path, receiver, monkeypatch):
+    loops = with_heartbeat(supervisor, tmp_path, Clock(local_at(3, 30)), receiver)
+    monkeypatch.setattr(loops, "loop4", lambda now: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        loops.tick()
+    assert FakeReceiver.pings == [("/ping/loops-nightly/fail", f"Bearer {HEARTBEAT_TOKEN}", "the nightly run raised ZeroDivisionError")]
+    assert kinds(loops) == ["failed"] and by_day(loops)["2026-09-20"]["outcome"] == "failed"
+
+
+def test_the_run_at_start_of_a_new_install_pings_too(supervisor, tmp_path, receiver):
+    loops = scheduled(supervisor, tmp_path, Clock(local_at(14, 0)), heartbeat_url=receiver, heartbeat_token=HEARTBEAT_TOKEN)
+    loops.tick()
+    assert runs_made(loops) == 1 and [p[0] for p in FakeReceiver.pings] == ["/ping/loops-nightly"]
+
+
+def test_a_manual_run_and_a_skipped_night_send_nothing(supervisor, tmp_path, receiver):
+    clock = Clock(local_at(14, 0))
+    loops = with_heartbeat(supervisor, tmp_path, clock, receiver)
+    loops.tick()  # 03:30 was skipped: the receiver's deadline reports it, not a ping
+    assert loops.run_once() is not None
+    assert runs_made(loops) == 1 and kinds(loops) == ["late"] and FakeReceiver.pings == []
+
+
+@pytest.mark.parametrize("missing", ["heartbeat_url", "heartbeat_token"])
+def test_without_both_options_no_heartbeat_is_sent(supervisor, tmp_path, receiver, missing):
+    loops = with_heartbeat(supervisor, tmp_path, Clock(local_at(3, 30)), receiver, **{missing: ""})
+    loops.tick()
+    assert runs_made(loops) == 1 and not kinds(loops) and FakeReceiver.pings == []
+
+
+@pytest.mark.parametrize(("answer", "reason"), [(401, "HTTP 401"), (None, "URLError")])
+def test_a_heartbeat_not_delivered_is_a_line_on_the_page_and_the_run_stands(supervisor, tmp_path, receiver, answer, reason):
+    url = receiver if answer else "http://127.0.0.1:9/ping/loops-nightly"  # port 9: nothing listens
+    FakeReceiver.status = answer or 200
+    loops = with_heartbeat(supervisor, tmp_path, Clock(local_at(3, 30)), url)
+    loops.tick()
+    state = loops.store.state()
+    assert runs_made(loops) == 1 and by_day(loops, state)["2026-09-20"]["outcome"] == "ran"
+    assert kinds(loops) == ["heartbeat_lost"] and reason in state["missed"][0]["detail"]
+    assert HEARTBEAT_TOKEN not in json.dumps(state)
+
+
 def test_a_start_while_a_run_is_running_is_dropped_never_queued(supervisor, tmp_path, caplog):
     clock = Clock(local_at(3, 30))
     loops = scheduled(supervisor, tmp_path, clock, last_run=local_at(3, 30, day=19))
