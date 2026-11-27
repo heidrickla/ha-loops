@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.17.2
+
+- The image builds on Home Assistant's base 3.24 (Alpine 3.24, Python 3.14), pinned by its index digest, in place of base 3.21 (Python 3.12). The tests and lint target Python 3.14 to match.
+
 ## 0.17.1
 
 - The options collector check reads the collector's `/status` `collection` first. Disabled ("disabled: <reason>") is a known state: an info line with the reason, no missed-run warning. Collecting keeps the missed-run check. A `/status` that cannot be read or holds another value is a warning, "collector state unknown". Until now a paused collector warned every weekday.

@@ -1,5 +1,6 @@
-# Multi-architecture base (amd64, aarch64); Alpine 3.21 carries Python 3.12, which the tests use.
-FROM ghcr.io/home-assistant/base:3.21
+# Multi-architecture base (amd64, aarch64); Alpine 3.24 carries Python 3.14, which the tests use.
+# Tag and index digest pinned.
+FROM ghcr.io/home-assistant/base:3.24@sha256:5021aac8a4b7f2a1397e23a9749dfe9f736463ffa471df6b200216c68d530fe6
 
 SHELL ["/bin/ash", "-o", "pipefail", "-c"]
 

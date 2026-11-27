@@ -28,10 +28,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # The server runs on the base image's python3: 3.12 on Alpine 3.21.
+      # The server runs on the base image's python3: 3.14 on Alpine 3.24.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: "3.14"
       - name: Install
         run: >-
           python -m pip install --quiet "ruff==0.15.21" "yamllint==1.35.1"

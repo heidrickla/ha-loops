@@ -16,7 +16,7 @@ jobs:
       - uses: actions/setup-python@v5
         timeout-minutes: 15
         with:
-          python-version: "3.12"
+          python-version: "3.14"
 
       # Everything pinned and pip-installed: the runner has no Docker actions
       # and no preinstalled linters.
@@ -43,7 +43,7 @@ jobs:
         timeout-minutes: 15
         run: shellcheck loops/run.sh
 
-      # The server runs on the base image's python3 (3.12); the checks and the
+      # The server runs on the base image's python3 (3.14); the checks and the
       # server are tested against a fake Supervisor. The image builds run on GitHub.
       - name: Tests
         timeout-minutes: 15

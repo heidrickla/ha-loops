@@ -1,11 +1,12 @@
 [project]
 name = "ha-loops"
-version = "0.17.1"
+version = "0.17.2"
 description = "Home Assistant add-on: nightly checks whose findings stay as checks, and the corpus of overridden automations"
 requires-python = ">=3.12"
 license = "MIT"
 
-# Runs under the add-on base image's Alpine python3 (3.12 on Alpine 3.21).
+# Runs under the add-on base image's Alpine python3 (3.14 on Alpine 3.24); the lint target stays
+# 3.12 so the code keeps its parenthesized except clauses.
 [tool.ruff]
 target-version = "py312"
 line-length = 200

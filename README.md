@@ -123,7 +123,7 @@ The order matters because the first start of 0.15.0 judges the nights at the `ru
 
 ## Develop
 
-The server is the Python standard library on the image's Python 3.12.
+The server is the Python standard library on the image's Python 3.14.
 
 ```
 python -m pytest -q tests
