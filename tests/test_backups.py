@@ -19,9 +19,6 @@ import server as srv
 import test_loops
 from test_loops import FakeSupervisor, options
 
-# The fake Supervisor, shared with the main suite.
-supervisor = test_loops.supervisor
-
 NOW = dt.datetime(2026, 11, 8, 9, 30, tzinfo=dt.UTC)
 LOCAL = {"hassio.local": {"protected": False, "size": 2_000_000_000}}
 OFFSITE = {"hassio.local": {"size": 2_000_000_000}, "cloud.cloud": {"size": 2_000_000_000}, "google_drive.x": {"size": 2_000_000_000}}

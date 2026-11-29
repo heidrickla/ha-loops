@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "loops"))
 import checks
 import network as nw
 import server as srv
-from test_loops import NOW, FakeSupervisor, options, supervisor  # noqa: F401
+from test_loops import NOW, FakeSupervisor, options
 
 SITE = "/proxy/network/api/s/default"
 V2 = "/proxy/network/v2/api/site/default"
@@ -460,7 +460,7 @@ def test_protect_macs_come_from_the_integrations_devices():
     assert nw.protect_macs(Ws()) == {"aa:bb:cc:00:00:01": "G4 Doorbell"}
 
 
-def test_the_nightly_run_reports_network_items_and_serves_them(supervisor, unifi, tmp_path):  # noqa: F811
+def test_the_nightly_run_reports_network_items_and_serves_them(supervisor, unifi, tmp_path):
     loops = srv.Loops(options(**opts(unifi)), str(tmp_path), api=checks.Api("test-token", base=supervisor), now=lambda: NOW)
     loops.socket = Ws
     run = loops.run_once()

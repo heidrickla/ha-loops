@@ -120,16 +120,6 @@ class FakeSupervisor(BaseHTTPRequestHandler):
         self.wfile.write(b"[]")
 
 
-@pytest.fixture
-def supervisor():
-    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeSupervisor)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    FakeSupervisor.posted.clear()
-    FakeSupervisor.paths.clear()
-    yield f"http://127.0.0.1:{server.server_address[1]}"
-    server.shutdown()
-
-
 def options(**extra) -> dict:
     return {
         "run_at": "03:30",
@@ -1563,6 +1553,7 @@ class FakeReceiver(BaseHTTPRequestHandler):
 
     pings: ClassVar[list] = []
     status: ClassVar[int] = 200
+    location: ClassVar[str | None] = None
 
     def log_message(self, *a):
         pass
@@ -1570,10 +1561,14 @@ class FakeReceiver(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
         FakeReceiver.pings.append((self.path, self.headers.get("Authorization"), self.rfile.read(length).decode()))
-        self.send_response(FakeReceiver.status)
+        self.send_response(FakeReceiver.status if self.command == "POST" else 200)
+        if FakeReceiver.location and self.command == "POST":
+            self.send_header("Location", FakeReceiver.location)
         self.send_header("Content-Length", "3")
         self.end_headers()
         self.wfile.write(b"ok\n")
+
+    do_GET = do_POST
 
 
 @pytest.fixture
@@ -1582,6 +1577,7 @@ def receiver():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     FakeReceiver.pings.clear()
     FakeReceiver.status = 200
+    FakeReceiver.location = None
     yield f"http://127.0.0.1:{server.server_address[1]}/ping/loops-nightly"
     server.shutdown()
 
@@ -1598,12 +1594,13 @@ def test_a_nightly_that_finishes_pings_the_receiver_once(supervisor, tmp_path, r
     assert FakeReceiver.pings == [("/ping/loops-nightly", f"Bearer {HEARTBEAT_TOKEN}", "")]
 
 
-def test_a_nightly_that_raises_pings_fail_with_the_exception_type(supervisor, tmp_path, receiver, monkeypatch):
-    loops = with_heartbeat(supervisor, tmp_path, Clock(local_at(3, 30)), receiver)
+@pytest.mark.parametrize("query", ["", "?source=nightly"])
+def test_a_nightly_that_raises_pings_fail_with_the_exception_type(supervisor, tmp_path, receiver, monkeypatch, query):
+    loops = with_heartbeat(supervisor, tmp_path, Clock(local_at(3, 30)), f"{receiver}/{query}")
     monkeypatch.setattr(loops, "loop4", lambda now: 1 / 0)
     with pytest.raises(ZeroDivisionError):
         loops.tick()
-    assert FakeReceiver.pings == [("/ping/loops-nightly/fail", f"Bearer {HEARTBEAT_TOKEN}", "the nightly run raised ZeroDivisionError")]
+    assert FakeReceiver.pings == [(f"/ping/loops-nightly/fail{query}", f"Bearer {HEARTBEAT_TOKEN}", "the nightly run raised ZeroDivisionError")]
     assert kinds(loops) == ["failed"] and by_day(loops)["2026-09-20"]["outcome"] == "failed"
 
 
@@ -1638,6 +1635,18 @@ def test_a_heartbeat_not_delivered_is_a_line_on_the_page_and_the_run_stands(supe
     assert runs_made(loops) == 1 and by_day(loops, state)["2026-09-20"]["outcome"] == "ran"
     assert kinds(loops) == ["heartbeat_lost"] and reason in state["missed"][0]["detail"]
     assert HEARTBEAT_TOKEN not in json.dumps(state)
+
+
+@pytest.mark.parametrize("url", ["data:,heartbeat", "https:///ping", "http://[bad/ping"])
+def test_a_heartbeat_requires_an_http_or_https_url_with_a_host(url):
+    assert srv.hb.ping({"heartbeat_url": url, "heartbeat_token": HEARTBEAT_TOKEN}) == "invalid heartbeat URL"
+
+
+def test_a_heartbeat_does_not_follow_a_redirect(receiver):
+    FakeReceiver.status = 302
+    FakeReceiver.location = "/elsewhere"
+    assert srv.hb.ping({"heartbeat_url": receiver, "heartbeat_token": HEARTBEAT_TOKEN}) == "HTTP 302"
+    assert FakeReceiver.pings == [("/ping/loops-nightly", f"Bearer {HEARTBEAT_TOKEN}", "")]
 
 
 def test_a_start_while_a_run_is_running_is_dropped_never_queued(supervisor, tmp_path, caplog):

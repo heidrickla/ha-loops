@@ -11,7 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "loops"))
 import checks
 import server as srv
-from test_loops import NOW, FakeSupervisor, StatesApi, options, supervisor  # noqa: F401
+from test_loops import NOW, FakeSupervisor, StatesApi, options
 from test_loops import StatsSocket as _StatsSocket
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -22,7 +22,7 @@ GENERIC = {"core_version", "addon_updates", "supervisor_issues", "backup_age", "
 HOMEASSISTANT_ROLE = re.compile(r"^(?:/.+/info|/core/.+|/homeassistant/.+|/supervisor/ping)$")
 
 
-def test_a_fresh_install_reports_only_the_generic_checks(supervisor, tmp_path):  # noqa: F811
+def test_a_fresh_install_reports_only_the_generic_checks(supervisor, tmp_path):
     loops = srv.Loops({"run_at": "03:30", "notify_target": ""}, str(tmp_path), api=checks.Api("test-token", base=supervisor), now=lambda: NOW)
     run = loops.run_once()
     assert {f["check"] for f in run["findings"]} <= GENERIC, run["findings"]
@@ -37,7 +37,7 @@ def test_the_uptime_kuma_add_on_is_found_when_the_key_is_set():
     assert checks.kuma_url({}, kuma[:1]) == ""
 
 
-def test_a_kuma_key_without_a_kuma_says_what_is_missing_and_no_key_is_silent(supervisor):  # noqa: F811
+def test_a_kuma_key_without_a_kuma_says_what_is_missing_and_no_key_is_silent(supervisor):
     api = checks.Api("test-token", base=supervisor)
     findings, state = checks.run_all(api, options(kuma_api_key="k"), {}, NOW)
     [f] = [f for f in findings if f["check"] == "kuma_down"]
@@ -54,7 +54,7 @@ class StatsSocket(_StatsSocket):
         return super().call(kind, **kw)
 
 
-def test_every_supervisor_path_read_is_one_the_homeassistant_role_allows(supervisor, tmp_path):  # noqa: F811
+def test_every_supervisor_path_read_is_one_the_homeassistant_role_allows(supervisor, tmp_path):
     assert not HOMEASSISTANT_ROLE.match("/addons") and not HOMEASSISTANT_ROLE.match("/backups"), "control: the manager-only lists"
     everything = options(
         kuma_api_key="k",

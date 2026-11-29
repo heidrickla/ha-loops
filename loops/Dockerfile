@@ -6,7 +6,7 @@ SHELL ["/bin/ash", "-o", "pipefail", "-c"]
 
 # The server is the Python standard library; nothing is pip-installed.
 # tzdata: local days are Home Assistant's time zone (zoneinfo reads /usr/share/zoneinfo)
-RUN apk add --no-cache python3 ca-certificates tzdata \
+RUN apk add --no-cache python3=3.14.10-r2 ca-certificates=20261020-r0 tzdata=2026f-r0 \
  && python3 -c "import http.server, ssl, urllib.request, zoneinfo; zoneinfo.ZoneInfo('America/Chicago'); print('python ok')"
 
 WORKDIR /opt/loops

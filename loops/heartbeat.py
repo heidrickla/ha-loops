@@ -9,38 +9,49 @@ from __future__ import annotations
 import logging
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
 LOG = logging.getLogger("loops")
 TIMEOUT = 10
 
 
-def target(options: dict) -> tuple[str, str] | None:
-    """The ping URL and token, or None when either option is empty."""
-    url = str(options.get("heartbeat_url") or "").strip().rstrip("/")
-    token = str(options.get("heartbeat_token") or "").strip()
-    return (url, token) if url and token else None
+class DirectReceiver(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # The bearer token belongs to the configured receiver.
+        return None
+
+
+OPENER = urllib.request.build_opener(DirectReceiver())
 
 
 def ping(options: dict, failure: str | None = None) -> str | None:
     """One ping: success when `failure` is None, else `/fail` with `failure` as the body. Returns why it was not
     delivered, or None when it was or no heartbeat is set."""
-    found = target(options)
-    if found is None:
+    url = str(options.get("heartbeat_url") or "").strip()
+    token = str(options.get("heartbeat_token") or "").strip()
+    if not url or not token:
         return None
-    url, token = found
+    try:
+        endpoint = urlsplit(url)
+    except ValueError:
+        return "invalid heartbeat URL"
+    if endpoint.scheme not in ("http", "https") or not endpoint.hostname:
+        return "invalid heartbeat URL"
+    path = endpoint.path.rstrip("/")
     if failure is not None:
-        url += "/fail"
+        path += "/fail"
     try:
         req = urllib.request.Request(
-            url,
+            endpoint._replace(path=path, fragment="").geturl(),
             data=(failure or "").encode(),
             method="POST",
             headers={"Authorization": f"Bearer {token}", "Content-Type": "text/plain; charset=utf-8"},
         )
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+        with OPENER.open(req, timeout=TIMEOUT) as resp:
             code = resp.status
     except urllib.error.HTTPError as err:
-        code = err.code
+        with err:
+            code = err.code
     except Exception as err:
         LOG.warning("heartbeat not delivered: %s", type(err).__name__)
         return type(err).__name__
