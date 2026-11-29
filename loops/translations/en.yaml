@@ -82,7 +82,11 @@ configuration:
     description: Host names of other add-ons that may read the API and start a run, besides the Supervisor and Home Assistant, such as a0d7b954-ssh for the SSH add-on. Each is resolved at every request.
   heartbeat_url:
     name: Heartbeat URL
-    description: Optional. Use the receiver's direct HTTP or HTTPS ping URL for this job, such as http://<receiver>:8792/ping/<check>. Each nightly run that finishes posts to it; one that raises posts to the URL with /fail added. A manual run sends nothing.
+    description: >-
+      Optional. Use the receiver's direct HTTP or HTTPS ping URL for this job,
+      such as http://<receiver>:8792/ping/<check>. Each nightly run that
+      finishes posts to it; one that raises posts to the URL with /fail added.
+      A manual run sends nothing.
   heartbeat_token:
     name: Heartbeat token
     description: Optional. The bearer token the receiver expects for this job. Without both this and the URL no heartbeat is sent.
