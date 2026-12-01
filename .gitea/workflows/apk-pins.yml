@@ -1,0 +1,69 @@
+name: Apk pins
+
+# Keeps the apk version pins in the add-on Dockerfile at what Alpine's index holds for the base image's
+# release, so an image rebuild does not fail on a version Alpine has moved. Weekly, or by hand. When a
+# pin moved it pushes the branch below and opens a pull request on the forge (old and new versions in
+# the body); when nothing moved it does neither. A package missing from the index fails the job.
+# Authentication is the token Gitea Actions gives the run: checkout keeps it for git, and the API calls
+# send it as a bearer token. tools/apk_pin_bump.py is the same file in ha-loops and ha-agent-memory.
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump:
+    name: Bump the apk pins
+    runs-on: ubuntu-latest
+    env:
+      DOCKERFILE: loops/Dockerfile
+      BRANCH: ci/apk-pins
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        timeout-minutes: 15
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        timeout-minutes: 15
+        with:
+          python-version: "3.14"
+
+      - name: Read the index and rewrite the pins
+        timeout-minutes: 10
+        run: python tools/apk_pin_bump.py "$DOCKERFILE" --summary "$RUNNER_TEMP/moves.md"
+
+      - name: Push the branch and open the pull request
+        timeout-minutes: 10
+        env:
+          TOKEN: ${{ github.token }}
+          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          if git diff --quiet -- "$DOCKERFILE"; then
+            echo "no pin moved, no branch, no pull request"
+            exit 0
+          fi
+          git config user.name "apk-pins"
+          git config user.email "apk-pins@users.noreply.invalid"
+          git switch -C "$BRANCH"
+          git commit --quiet -m "chore(deps): move the apk pins to Alpine's current versions" -- "$DOCKERFILE"
+          git push --force origin "HEAD:refs/heads/$BRANCH"
+          curl -fsS -o "$RUNNER_TEMP/open.json" -H "Authorization: token $TOKEN" "$API/pulls?state=open&limit=50"
+          open=$(python -c '
+          import json, os, sys
+          print(sum(1 for pr in json.load(open(sys.argv[1])) if pr["head"]["ref"] == os.environ["BRANCH"]))' "$RUNNER_TEMP/open.json")
+          if [ "$open" != 0 ]; then
+            echo "a pull request for $BRANCH is already open; the branch is updated"
+            exit 0
+          fi
+          python - "$RUNNER_TEMP/moves.md" > "$RUNNER_TEMP/pr.json" <<'PY'
+          import json, os, sys
+          moves = open(sys.argv[1]).read()
+          body = "The Alpine index for the base image's release holds newer versions of pinned packages:\n\n" + moves
+          print(json.dumps({"title": "chore(deps): move the apk pins to Alpine's current versions", "head": os.environ["BRANCH"], "base": os.environ["BASE"], "body": body}))
+          PY
+          curl -fsS -X POST -H "Authorization: token $TOKEN" -H "Content-Type: application/json" --data @"$RUNNER_TEMP/pr.json" "$API/pulls" > /dev/null
+          echo "pull request opened from $BRANCH"
