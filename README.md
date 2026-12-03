@@ -117,7 +117,7 @@ The add-on reads the Supervisor with the `homeassistant` role: its reads are the
 | `loops/controller.py` | loop 7: HVAC energy per cooling degree-day |
 | `loops/collector.py` | loop 4: the manual-action record and its baseline score |
 | `loops/hass_ws.py` | Core's websocket API, standard library |
-| `loops/panel.html` | the ingress page: SVG charts drawn in the browser from the `/api` JSON, dark with a light toggle, no external assets |
+| `loops/panel.html` | the ingress page: SVG charts drawn in the browser from the `/api` JSON, no external assets; its theme toggle cycles dark (the first-visit mode), light and Home Assistant default, which takes the colors and font of the Home Assistant frontend around the panel |
 | `loops/page.py` | loads `panel.html` and the vendored theme for the server |
 | `loops/airgap-theme/` | the shared airgap theme (`theme.css`, `theme.js`), copied with `theme-sync copy` |
 | `tools/preview_server.py` | serves the page with invented data, for the screenshots |

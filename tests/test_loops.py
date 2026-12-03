@@ -559,11 +559,16 @@ def test_server_serves_dark_page_and_json(supervisor, tmp_path):
         assert '<html lang="en" data-theme="dark">' in html
         # the shared theme is linked ahead of the page's own styles and served beside it
         assert html.index('href="airgap-theme/theme.css"') < html.index("<style>")
-        assert 'src="airgap-theme/theme.js"' in html and "data-theme-toggle" in html
+        assert 'src="airgap-theme/theme.js"' in html
+        # a text-only toggle: theme.js names the next of dark, light and Home Assistant default in it
+        assert "data-theme-toggle>Light theme</button>" in html
         for name, ctype in (("theme.css", "text/css"), ("theme.js", "text/javascript")):
             asset = urllib.request.urlopen(base + "/airgap-theme/" + name)
             assert asset.headers["Content-Type"].startswith(ctype)
-            assert asset.read().decode().startswith("/* airgap-theme 1.")
+            body = asset.read().decode()
+            assert body.startswith("/* airgap-theme 1.")
+            if name == "theme.css":
+                assert '[data-theme="default"]' in body
         # under ingress the page sits below /api/hassio_ingress/<token>/, so an absolute fetch misses
         assert '"api/latest.json"' in html and '"/api/' not in html
         assert json.loads(urllib.request.urlopen(base + "/api/latest.json").read()) is None

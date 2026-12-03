@@ -60,7 +60,7 @@ details.runs summary { cursor: pointer; }
     <div class="row">
       <span class="pill" id="chip-run"><i class="live"></i><span>Loading</span></span>
       <span class="pill" id="chip-rec"><i class="live"></i><span>Action recorder</span></span>
-      <button id="theme" class="ghost" type="button" aria-label="Switch theme" data-theme-toggle>Light / dark</button>
+      <button class="ghost" type="button" data-theme-toggle>Light theme</button>
     </div>
   </header>
   <nav class="tabs" aria-label="Page sections"><a href="#overview">Latest</a><a href="#find-title">Findings</a><a href="#rank-title">Overrides</a><a href="#cdd-title">Energy</a><a href="#rec-title">Recorder</a></nav>
@@ -653,8 +653,9 @@ async function load() {
     ? (failed.length === feeds.length ? "All feeds unavailable; retrying" : "Partial data: " + failed.join(", ") + " unavailable; retrying")
     : "Updated " + dtf.full.format(new Date());
 }
-// theme.js owns the toggle and the stored choice; the charts read colors when drawn, so redraw on a change
-new MutationObserver(renderAll).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+// theme.js owns the toggle and the stored choice; the charts read colors when drawn, so redraw when the mode
+// changes or when the default mode copies Home Assistant's variables onto <html>
+new MutationObserver(renderAll).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "style"] });
 // redraw on a width change only: a height change (an expanded row) must not rebuild the page
 let resizeTimer = 0, drawnWidth = 0;
 new ResizeObserver((entries) => {

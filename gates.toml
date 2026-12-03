@@ -1,0 +1,17 @@
+# The gates a change to ha-loops lands under: the CI's own commands (.gitea/workflows/validate.yml),
+# run in $HOME/venvs/ha-loops (Python 3.14, the pins of that workflow). `ship land` runs each gate whose paths match.
+
+[[gate]]
+name = "lint"
+command = ["bash", "-c", "export PATH=$HOME/venvs/ha-loops/bin:$PATH && ruff check . && ruff format --check . && yamllint -d '{extends: relaxed, rules: {line-length: {max: 260}, comments: {min-spaces-from-content: 1}}}' repository.yaml loops/config.yaml loops/translations/en.yaml .gitea/workflows/ .github/workflows/ && shellcheck loops/run.sh"]
+paths = ["**/*.py", "**/*.yaml", "**/*.yml", "**/*.sh", "pyproject.toml", "gates.toml"]
+
+[[gate]]
+name = "test"
+command = ["bash", "-c", "export PATH=$HOME/venvs/ha-loops/bin:$PATH && python -m pytest -q -p no:cacheprovider tests"]
+paths = ["loops/**", "tests/**", "tools/**", "pyproject.toml"]
+
+# proofscan.toml opts the repository in; the base is named, since a worktree branch often has no upstream.
+[[gate]]
+name = "proofscan"
+command = ["proofscan", "gate", ".", "--base", "gitea/main"]

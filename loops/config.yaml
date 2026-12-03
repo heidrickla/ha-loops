@@ -1,5 +1,5 @@
 name: Loops
-version: "0.18.1"
+version: "0.19.0"
 slug: loops
 description: Nightly health checks of Home Assistant, and the automations people undo by hand
 url: https://github.com/heidrickla/ha-loops
