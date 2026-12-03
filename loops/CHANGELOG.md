@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.18.1
+
+- The README shows fresh screenshots rendered from the committed panel by `tools/preview_server.py`, links the documentation, changelog and license, and no longer carries the 0.15.0 upgrade notes.
+
 ## 0.18.0
 
 - Optional heartbeat: `heartbeat_url` and `heartbeat_token` name a heartbeat receiver's ping URL for this job and its bearer token. Each nightly run (and the run at start of a new install) that finishes posts to the URL; one that raises posts to `<url>/fail` with the exception's type as the body. A manual run sends nothing, and without both options nothing is sent. A heartbeat that is not delivered never fails the run and is a line on the panel. The estate's receiver (estate-heartbeat) then reports a night that failed or never ran.
