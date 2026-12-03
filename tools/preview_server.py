@@ -8,12 +8,13 @@ Open http://127.0.0.1:<port>/ (default 8099). Every name, entity and number is m
 import json
 import random
 import sys
-from datetime import date, datetime, timedelta, UTC
+from datetime import datetime, timedelta, UTC
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 
 NOW = datetime.now(UTC).replace(microsecond=0)
+TODAY = NOW.date()
 RNG = random.Random(7)
 
 
@@ -89,7 +90,7 @@ def _ranking() -> list[dict]:
 def _controller() -> dict:
     zones = ["Upstairs", "Downstairs"]
     weeks, days = [], []
-    start = date.today() - timedelta(days=84)
+    start = TODAY - timedelta(days=84)
     for w in range(12):
         first = start + timedelta(days=7 * w)
         last = first + timedelta(days=6)
@@ -111,7 +112,7 @@ def _controller() -> dict:
             }
         )
     for d in range(60, 0, -1):
-        day = date.today() - timedelta(days=d)
+        day = TODAY - timedelta(days=d)
         cdd = round(RNG.uniform(2, 16), 1)
         days.append(
             {
