@@ -1,16 +1,18 @@
 # Loops
 
-A Home Assistant add-on that checks the installation every night and keeps what it finds: updates, Supervisor issues, backup age, disk, entities gone unavailable, Core log errors, safety devices and locks offline, low batteries, automations that reference entities that no longer exist (an automation config that names only devices counts as read). It also keeps the corpus of automations people undo by hand, ranked on its page, and a record of manual actions. Findings are reported when new, on the Loops page in the sidebar and, if you choose, as a phone notification.
+A Home Assistant add-on that checks your installation every night and reports what it finds on a sidebar page and, if you choose, your phone.
+
+It checks updates, Supervisor issues, backup age, disk, entities gone unavailable, Core log errors, safety devices and locks offline, low batteries, automations that reference entities that no longer exist (an automation config that names only devices counts as read). It also ranks the automations people undo by hand and records manual actions. Findings are reported when new.
 
 ## Screenshots
 
-![The redesigned Loops overview with severity counts and nightly findings](docs/images/dashboard-overview-preview.png)
+![The Loops overview with severity counts and nightly findings](docs/images/dashboard-overview-preview.png)
 
-The overview in the shared airgap theme, rendered from the committed panel with invented findings.
+The overview in the shared airgap theme, with invented findings.
 
-![The redesigned Loops override ranking and energy charts](docs/images/dashboard-overrides-preview.png)
+![The Loops override ranking and energy charts](docs/images/dashboard-overrides-preview.png)
 
-The override names are invented; the energy charts are drawn from one installation's measurements. The [earlier findings screenshot](docs/images/findings.png) is retained for history.
+The override ranking and energy charts, with invented names and measurements. `python tools/preview_server.py` serves the page with this data.
 
 ## Install
 
@@ -20,7 +22,7 @@ The override names are invented; the energy charts are drawn from one installati
 1. Select the first button and add the repository.
 2. Select the second button, then Install, then Start. Nothing has to be typed: the checks read the Supervisor and Home Assistant APIs with the add-on's own access.
 
-The add-on runs on amd64 and aarch64.
+The add-on runs on amd64 and aarch64 and needs a Home Assistant installation with the Supervisor (the add-on store). Expected result: Loops appears in the sidebar and shows the first run's findings when that run finishes.
 
 ## Setup
 
@@ -76,14 +78,12 @@ Only `run_at` and `notify_target` show in the form; the rest are under "Show unu
 
 The add-on reads the Supervisor with the `homeassistant` role: its reads are the `info` endpoints and the Core log, and it changes nothing in the Supervisor. The backup sweep removes backups through Home Assistant's own `backup/delete` websocket command.
 
-## Upgrading to 0.15.0
-
-Versions before 0.15.0 read `run_at` in the add-on process's own zone, which is UTC whatever Home Assistant's zone is, since the process does not get the container's `TZ`. From 0.15.0 `run_at` is a wall time in Home Assistant's time zone. To keep the nightly run at the time it has had:
-
-1. Set `run_at` to that time in Home Assistant's zone, and save without restarting the add-on: the old version would read the new value in UTC. 03:30 UTC is 21:30 in America/Chicago while standard time is in force.
-2. Update. The new version starts with the new `run_at`.
-
-The order matters because the first start of 0.15.0 judges the nights at the `run_at` it reads, and a night that has an outcome keeps it. With the state the old version left, that start counts the night of its last run as settled (recorded as unknown, since that version kept no record of whether its last run was the nightly or a manual one), runs nothing in the middle of the day, and runs the coming night once at the new time; a night whose time passed more than 10 minutes before the start without a run is recorded as skipped.
+| Read | For |
+|---|---|
+| [loops/DOCS.md](loops/DOCS.md) | Every check and its severity. |
+| [loops/CHANGELOG.md](loops/CHANGELOG.md) | What each release changed. |
+| [Develop](#develop) | Contributing: tests, lint and the theme check. |
+| [LICENSE](LICENSE) | The license. |
 
 ## Endpoints
 
@@ -120,6 +120,8 @@ The order matters because the first start of 0.15.0 judges the nights at the `ru
 | `loops/panel.html` | the ingress page: SVG charts drawn in the browser from the `/api` JSON, dark with a light toggle, no external assets |
 | `loops/page.py` | loads `panel.html` and the vendored theme for the server |
 | `loops/airgap-theme/` | the shared airgap theme (`theme.css`, `theme.js`), copied with `theme-sync copy` |
+| `tools/preview_server.py` | serves the page with invented data, for the screenshots |
+| `tools/apk_pin_bump.py` | bumps the Alpine package pins in the Dockerfile |
 | `tests/` | the suite against a fake Supervisor, the server end to end |
 
 ## Develop
