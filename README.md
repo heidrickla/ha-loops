@@ -8,7 +8,7 @@ It checks updates, Supervisor issues, backup age, disk, entities gone unavailabl
 
 ![The Loops overview with severity counts and nightly findings](docs/images/dashboard-overview-preview.png)
 
-The overview in the shared airgap theme, with invented findings.
+The overview in the shared airgap theme, with invented findings. The panel offers dark mode, light mode and Home Assistant's default theme.
 
 ![The Loops override ranking and energy charts](docs/images/dashboard-overrides-preview.png)
 
@@ -23,6 +23,10 @@ The override ranking and energy charts, with invented names and measurements. `p
 2. Select the second button, then Install, then Start. Nothing has to be typed: the checks read the Supervisor and Home Assistant APIs with the add-on's own access.
 
 The add-on runs on amd64 and aarch64 and needs a Home Assistant installation with the Supervisor (the add-on store). Expected result: Loops appears in the sidebar and shows the first run's findings when that run finishes.
+
+## Upgrade from 0.13
+
+`run_at` now uses Home Assistant's time zone. To keep the same run time as 0.13, convert the old UTC time to your local time and save that value before starting the update. The backup sweep is optional. Set `backup_sweep_days` if you want Loops to remove older local backups that were made outside the automatic schedule.
 
 ## Setup
 
