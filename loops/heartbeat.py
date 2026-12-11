@@ -1,4 +1,4 @@
-"""The nightly run's heartbeat to the estate's heartbeat receiver (estate-heartbeat on gpurack2). A scheduled run that
+"""The nightly run's heartbeat to the configured receiver. A scheduled run that
 finishes POSTs `heartbeat_url`; one that raises POSTs `<heartbeat_url>/fail` with the exception's type as the body, so
 the receiver pages on the failure at once and on a missing ping after its grace window. A manual run sends nothing.
 Without both `heartbeat_url` and `heartbeat_token` nothing is sent. A ping that is not delivered never fails the run:

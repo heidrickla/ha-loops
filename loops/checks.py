@@ -10,11 +10,17 @@ from __future__ import annotations
 import base64
 import collections
 import datetime as dt
+import http.client
+import io
 import json
+import os
 import re
+import socket
 import urllib.error
 import urllib.request
 from zoneinfo import ZoneInfo
+
+import gpu_driver
 
 SUPERVISOR = "http://supervisor"
 LOG_LINE = re.compile(r"^\S+ \S+ (\w+) \(([\w-]+)\) \[([\w.-]+)\] (.*)$")
@@ -26,18 +32,56 @@ METRIC = re.compile(r"^monitor_status\{(.*)\} (\S+)$")
 LABEL = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
 
 
-class Api:
-    """Supervisor and core reads with the add-on's own token."""
+class _UnixConnection(http.client.HTTPConnection):
+    """HTTP over the Supervisor's Unix socket, which names the caller, so no token is sent."""
 
-    def __init__(self, token: str, base: str = SUPERVISOR, timeout: int = 60):
+    def __init__(self, path: str, timeout: float):
+        super().__init__("supervisor", timeout=timeout)
+        self.socket_path = path
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.socket_path)
+
+
+class Api:
+    """Supervisor and core reads. Over the Unix socket the Supervisor gives every add-on (`SUPERVISOR_SOCKET`) when
+    one is set; with `base` given, or no socket, over HTTP with the add-on's own token."""
+
+    def __init__(self, token: str, base: str | None = None, timeout: int = 60, socket_path: str | None = None):
         self.token = token
-        self.base = base
         self.timeout = timeout
+        self.socket_path = socket_path if base is None else None
+        if base is None and socket_path is None:
+            self.socket_path = os.environ.get("SUPERVISOR_SOCKET") or None
+        self.base = base or SUPERVISOR
+
+    def _send(self, method: str, path: str, body: bytes | None = None, content_type: str | None = None) -> tuple[int, bytes]:
+        """One request; the status and body, whatever the status. Raises OSError when nothing answers."""
+        headers = {}
+        if content_type:
+            headers["Content-Type"] = content_type
+        if self.socket_path:
+            conn = _UnixConnection(self.socket_path, self.timeout)
+            try:
+                conn.request(method, path, body=body, headers=headers)
+                resp = conn.getresponse()
+                return resp.status, resp.read()
+            finally:
+                conn.close()
+        headers["Authorization"] = f"Bearer {self.token}"
+        req = urllib.request.Request(f"{self.base}{path}", data=body, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as err:
+            return err.code, err.read()
 
     def get(self, path: str, raw: bool = False):
-        req = urllib.request.Request(f"{self.base}{path}", headers={"Authorization": f"Bearer {self.token}"})
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            body = resp.read()
+        status, body = self._send("GET", path)
+        if status >= 400:
+            raise urllib.error.HTTPError(f"{self.base}{path}", status, f"HTTP {status}", http.client.HTTPMessage(), io.BytesIO(body))
         if raw:
             return body.decode("utf-8", "replace")
         doc = json.loads(body)
@@ -47,17 +91,7 @@ class Api:
         return self.get(f"/core/api{path}")
 
     def post_core(self, path: str, body: dict) -> int:
-        req = urllib.request.Request(
-            f"{self.base}/core/api{path}",
-            data=json.dumps(body).encode(),
-            method="POST",
-            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return resp.status
-        except urllib.error.HTTPError as err:
-            return err.code
+        return self._send("POST", f"/core/api{path}", json.dumps(body).encode(), "application/json")[0]
 
 
 def finding(check: str, severity: str, title: str, detail: str = "", value=None) -> dict:
@@ -677,9 +711,15 @@ def run_all(api: Api, options: dict, state: dict, now: dt.datetime) -> tuple[lis
     memory, collector = memory_url(options), collector_url(options)
     findings += guard("memory_review", memory_review, memory, now)
     findings += guard("options_collector", options_collector, collector, now)
+    try:
+        out, new_state["gpu_driver"] = gpu_driver.check(options, state.get("gpu_driver"))
+        findings += out
+    except Exception as err:  # state kept as it was, so a filed card is not filed twice
+        findings.append(finding("gpu_driver", "warn", f"check gpu_driver failed: {type(err).__name__}: {err}"))
     new_state["optional"] = {
         "uptime_kuma": (f"on, {kuma}" if kuma else "kuma_api_key set, no kuma_url") if key else "off",
         "agent_memory": "on" if memory else "off",
         "options_collector": "on" if collector else "off",
+        "gpu_driver": ("on, cards filed" if all(gpu_driver.console(options)) else "on, no cards (set console_url and console_token)") if gpu_driver.driver_url(options) else "off",
     }
     return findings, new_state

@@ -1,5 +1,5 @@
 name: Loops
-version: "0.19.2"
+version: "0.20.0"
 slug: loops
 description: Nightly health checks of Home Assistant, and the automations people undo by hand
 url: https://github.com/heidrickla/ha-loops
@@ -11,6 +11,8 @@ init: false
 homeassistant_api: true
 hassio_api: true
 hassio_role: homeassistant
+# Calls use the Supervisor Unix socket; no token.
+supervisor_api_tcp: false
 ingress: true
 ingress_port: 8095
 panel_icon: mdi:sync-circle
@@ -35,6 +37,9 @@ schema:
     - str?
   memory_url: str?
   collector_url: str?
+  gpu_driver_url: url?
+  console_url: url?
+  console_token: password?
   hvac_zones:
     - match(^[^=,]+=[^=,]+(,[^=,]+)*$)?
   outdoor_temperature: str?

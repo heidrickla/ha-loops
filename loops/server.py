@@ -44,7 +44,7 @@ import overrides as ov
 import page
 from zoneinfo import ZoneInfo
 
-VERSION = "0.19.2"
+VERSION = "0.20.0"
 LOG = logging.getLogger("loops")
 # A run more than this after its slot is skipped, not replayed: a restart or a paused VM must not
 # run the nightly checks in the middle of the day.
@@ -330,7 +330,8 @@ class Loops:
         self.now = now or (lambda: dt.datetime.now(dt.UTC))
         self.store = Store(data_dir, self.now)
         self.corpus = ov.Corpus(data_dir)
-        self.api = api or checks.Api(os.environ.get("SUPERVISOR_TOKEN", ""))
+        token = os.environ.get("SUPERVISOR_TOKEN", "")
+        self.api = api or checks.Api(token)
         self.lock = threading.Lock()
         self.controller = ctl.Controller(data_dir)
         self.data_dir = data_dir
@@ -344,7 +345,7 @@ class Loops:
         self._clock_reason: str | None = None
         self._clock_read = "synced"
         self._clock_held_since: dt.datetime | None = None
-        self.socket = lambda: hass_ws.CoreSocket(os.environ.get("SUPERVISOR_TOKEN", ""))
+        self.socket = lambda: hass_ws.CoreSocket(token, socket_path=os.environ.get("SUPERVISOR_SOCKET") or None)
 
     def tz(self) -> ZoneInfo:
         """Home Assistant's own time zone, read from Core; local days and the nightly slot are its days. The process's
@@ -1039,7 +1040,7 @@ def main(argv: list[str] | None = None) -> int:
         ping = loops.api.get("/supervisor/ping")
     except Exception as err:  # the first thing to know when every check reads 401
         ping = f"{type(err).__name__}: {err}"
-    LOG.info("supervisor token present: %s (%d chars); ping: %s", bool(token), len(token), ping)
+    LOG.info("supervisor over %s; token present: %s (%d chars); ping: %s", "the socket" if loops.api.socket_path else "TCP", bool(token), len(token), ping)
     server = serve(loops, args.port)
     stop = threading.Event()
     threading.Thread(target=loops.scheduler, args=(stop,), name="scheduler", daemon=True).start()
@@ -1049,6 +1050,7 @@ def main(argv: list[str] | None = None) -> int:
         "Uptime Kuma": "on" if loops.options.get("kuma_api_key") else "off (set kuma_api_key)",
         "agent memory": "on" if checks.memory_url(loops.options) else "off (set memory_url)",
         "options collector": "on" if checks.collector_url(loops.options) else "off (set collector_url)",
+        "GPU driver": "on" if loops.options.get("gpu_driver_url") else "off (set gpu_driver_url)",
         "UniFi network": "on" if nw.status(loops.options) == "on" else "off (set unifi_username and unifi_password)",
         "HVAC per degree-day": "on" if loops.options.get("hvac_zones") else "off (set hvac_zones)",
         "backup sweep": f"on, {loops.options['backup_sweep_days']} days" if loops.options.get("backup_sweep_days") else "off (set backup_sweep_days)",

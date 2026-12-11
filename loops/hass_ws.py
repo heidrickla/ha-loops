@@ -21,8 +21,10 @@ class CoreError(Exception):
 
 
 class CoreSocket:
-    def __init__(self, token: str, host: str = "supervisor", port: int = 80, path: str = "/core/websocket", timeout: float = 120):
+    def __init__(self, token: str, host: str = "supervisor", port: int = 80, path: str = "/core/websocket", timeout: float = 120, socket_path: str | None = None):
         self.token, self.host, self.port, self.path, self.timeout = token, host, port, path, timeout
+        # Over the Supervisor's Unix socket (which names the caller) the token is not read; the handshake still asks for one
+        self.socket_path = socket_path
         self.sock: socket.socket | None = None
         self.ids = itertools.count(1)
         self.buf = b""
@@ -35,7 +37,12 @@ class CoreSocket:
         self.close()
 
     def connect(self) -> None:
-        self.sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        if self.socket_path:
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.settimeout(self.timeout)
+            self.sock.connect(self.socket_path)
+        else:
+            self.sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
         key = base64.b64encode(os.urandom(16)).decode()
         self.sock.sendall((f"GET {self.path} HTTP/1.1\r\nHost: {self.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
         while b"\r\n\r\n" not in self.buf:

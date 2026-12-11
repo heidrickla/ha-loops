@@ -26,7 +26,7 @@ def test_a_fresh_install_reports_only_the_generic_checks(supervisor, tmp_path):
     loops = srv.Loops({"run_at": "03:30", "notify_target": ""}, str(tmp_path), api=checks.Api("test-token", base=supervisor), now=lambda: NOW)
     run = loops.run_once()
     assert {f["check"] for f in run["findings"]} <= GENERIC, run["findings"]
-    assert set(run["optional"].values()) == {"off"} and len(run["optional"]) == 6
+    assert set(run["optional"].values()) == {"off"} and len(run["optional"]) == 7
     assert FakeSupervisor.posted == [], "no notify target, nothing sent"
 
 
@@ -89,7 +89,7 @@ def test_the_form_shows_two_options_and_every_option_is_described():
     schema = re.findall(r"^  (\w+):", text.split("\nschema:\n", 1)[1], re.M)
     described = re.findall(r"^  (\w+):$", (ROOT / "loops" / "translations" / "en.yaml").read_text(encoding="utf-8"), re.M)
     assert shown == ["run_at", "notify_target"]
-    assert set(schema) == set(described) and len(schema) == 29
+    assert set(schema) == set(described) and len(schema) == 32
 
 
 def test_no_value_from_one_home_is_shipped():

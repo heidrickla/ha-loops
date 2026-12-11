@@ -6,16 +6,16 @@ SHELL ["/bin/ash", "-o", "pipefail", "-c"]
 
 # The server is the Python standard library; nothing is pip-installed.
 # tzdata: local days are Home Assistant's time zone (zoneinfo reads /usr/share/zoneinfo)
-RUN apk add --no-cache python3=3.14.10-r2 ca-certificates=20261020-r0 tzdata=2026f-r0 \
+RUN apk add --no-cache python3=3.14.11-r0 ca-certificates=20261020-r0 tzdata=2026f-r0 \
  && python3 -c "import http.server, ssl, urllib.request, zoneinfo; zoneinfo.ZoneInfo('America/Chicago'); print('python ok')"
 
 WORKDIR /opt/loops
-COPY server.py checks.py overrides.py page.py hass_ws.py heartbeat.py controller.py collector.py network.py backups.py ./
+COPY server.py checks.py overrides.py page.py hass_ws.py heartbeat.py controller.py collector.py network.py backups.py gpu_driver.py ./
 
 COPY panel.html ./
 COPY airgap-theme ./airgap-theme
 
-RUN python3 -m py_compile server.py checks.py overrides.py page.py hass_ws.py heartbeat.py controller.py collector.py network.py backups.py
+RUN python3 -m py_compile server.py checks.py overrides.py page.py hass_ws.py heartbeat.py controller.py collector.py network.py backups.py gpu_driver.py
 
 COPY run.sh /run.sh
 RUN chmod +x /run.sh

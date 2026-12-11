@@ -100,11 +100,17 @@ def rewrite(text: str, indexes: dict[str, dict[str, set[str]]]) -> tuple[str, li
     return new_text, moves
 
 
+def alpine_architecture(value: str) -> str:
+    if re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)*", value) is None:
+        raise argparse.ArgumentTypeError("expected an Alpine architecture name")
+    return value
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("dockerfile", type=Path)
     parser.add_argument("--summary", type=Path)
-    parser.add_argument("--arch", action="append")
+    parser.add_argument("--arch", action="append", type=alpine_architecture)
     parser.add_argument("--index-dir", type=Path)
     args = parser.parse_args()
     try:

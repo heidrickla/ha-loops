@@ -107,6 +107,28 @@ def test_architectures_that_disagree_fail(tmp_path, capsys):
         bump.rewrite(DOCKERFILE, indexes)
 
 
+def test_architecture_override_accepts_another_alpine_architecture(tmp_path):
+    code, text, _ = run(tmp_path, INDEX, arches=("riscv64",))
+    assert code == 0
+    assert "python3=3.14.11-r0" in text
+
+
+def test_architecture_override_checks_the_name_before_reading_indexes(tmp_path, monkeypatch, capsys):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(DOCKERFILE)
+    monkeypatch.setattr(sys, "argv", ["apk_pin_bump.py", str(dockerfile), "--arch", "riscv 64"])
+
+    def unexpected_fetch(*args):
+        pytest.fail("invalid architecture reached index lookup")
+
+    monkeypatch.setattr(bump, "fetch_index", unexpected_fetch)
+    with pytest.raises(SystemExit) as error:
+        bump.main()
+    assert error.value.code == 2
+    assert "expected an Alpine architecture name" in capsys.readouterr().err
+    assert dockerfile.read_text() == DOCKERFILE
+
+
 def test_dockerfile_without_pins_fails():
     with pytest.raises(bump.BumpError, match="no name=version pin"):
         bump.rewrite("FROM ghcr.io/home-assistant/base:3.24\nRUN apk add --no-cache python3\n", {"x86_64": bump.parse_index(INDEX)})

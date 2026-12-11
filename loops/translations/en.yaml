@@ -38,6 +38,24 @@ configuration:
   collector_url:
     name: Options collector URL
     description: Optional. An options collector whose weekday run the check reads from /runs. Empty turns the check off.
+  gpu_driver_url:
+    name: GPU driver URL
+    description: >-
+      Optional. The read-only driver endpoint of a GPU host's monitor, such as
+      http://host:8790/v1/driver. A newer held NVIDIA driver, or a loaded
+      module that is not the installed driver, is a finding. Empty turns the
+      check off.
+  console_url:
+    name: Console URL
+    description: >-
+      Optional, with the GPU driver check. The base URL of the AI Console's
+      service intake, where each new driver finding is filed once as a card.
+      Empty files no cards; the findings are still reported.
+  console_token:
+    name: Console token
+    description: >-
+      Optional, with Console URL. This add-on's service token for the Console.
+      Empty files no cards.
   hvac_zones:
     name: HVAC zones
     description: Turns the HVAC per degree-day loop on. One entry per zone, name=statistic_id[,statistic_id], the energy statistics of every circuit that runs it (compressor and air handler).

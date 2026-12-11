@@ -48,11 +48,11 @@ def read_frame(conn: socket.socket) -> tuple[int, bytes]:
     return b0 & 0x0F, bytes(b ^ mask[i % 4] for i, b in enumerate(take(n)))
 
 
-def serve(script):
-    srv = socket.socket()
-    srv.bind(("127.0.0.1", 0))
+def serve(script, path: str | None = None):
+    srv = socket.socket(socket.AF_UNIX) if path else socket.socket()
+    srv.bind(path or ("127.0.0.1", 0))
     srv.listen(1)
-    port = srv.getsockname()[1]
+    port = 0 if path else srv.getsockname()[1]
     seen: dict = {}
 
     def run():
@@ -117,3 +117,20 @@ def test_a_refused_auth_and_a_failed_call_raise():
     port, _ = serve(fail)
     with hass_ws.CoreSocket("tok", host="127.0.0.1", port=port, timeout=10) as ws, pytest.raises(hass_ws.CoreError, match="unknown_command"):
         ws.call("nope")
+
+
+def test_over_the_supervisor_socket_the_handshake_runs_and_no_tcp_connection_is_made(tmp_path):
+    def script(conn, seen):
+        _, auth = read_frame(conn)
+        seen["auth"] = json.loads(auth)
+        conn.sendall(frame(0x1, json.dumps({"type": "auth_ok"}).encode()))
+        _, call = read_frame(conn)
+        conn.sendall(frame(0x1, json.dumps({"id": json.loads(call)["id"], "type": "result", "success": True, "result": {"ok": 1}}).encode()))
+
+    path = str(tmp_path / "supervisor.sock")
+    _, seen = serve(script, path)
+    # host and port point nowhere: a TCP attempt would fail
+    with hass_ws.CoreSocket("", host="127.0.0.1", port=1, timeout=10, socket_path=path) as ws:
+        assert ws.call("config/entity_registry/list") == {"ok": 1}
+    seen["thread"].join(10)
+    assert seen["auth"]["type"] == "auth"
