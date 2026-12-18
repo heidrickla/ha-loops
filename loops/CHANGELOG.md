@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.21.0
+
+- The dashboard uses airgap-theme 1.4.0: stronger progress and status colors in dark and light mode, with a green status color.
+- The NVIDIA driver check takes the host name for its findings and cards from the driver endpoint's `host` field, so it fits any GPU host.
+- The configuration guide's table of optional checks lists each check with the option that turns it on, and drops the upgrade note for the 0.13 schedule change.
+- The dashboard screenshots are retaken from the current panel.
+
 ## 0.20.0
 
 - New check `gpu_driver`, off until `gpu_driver_url` is set: reads a GPU host's monitor `/v1/driver` and warns when a held NVIDIA driver package has a newer candidate, or the loaded kernel module is not the installed driver. With `console_url` and `console_token` set, each new finding is filed once as a service ask on the AI Console (idempotent by key), and the filed keys are kept so a repeat night files nothing. A failed read or a failed filing is a warning, and the filing is retried the next night.

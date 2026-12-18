@@ -23,7 +23,7 @@ NEW = "580.211.01-0ubuntu0.24.04.1"
 
 def doc(loaded="580.196.07", **pkgs):
     held = [{"package": n, "installed": i, "candidate": c} for n, (i, c) in pkgs.items()]
-    return {"host": "example-gpu", "read_at": "2026-12-05T21:00:00Z", "loaded": loaded, "held": held}
+    return {"host": "gpu-host", "read_at": "2026-12-05T21:00:00Z", "loaded": loaded, "held": held}
 
 
 CURRENT = {META: (OLD, OLD), "libnvidia-compute-580-server": (OLD, OLD), "nvidia-cuda-toolkit": ("12.0", "12.4")}
@@ -73,11 +73,11 @@ def test_a_current_driver_is_no_finding(host):
 def test_an_update_files_one_upgrade_card_for_the_driver_packages_only(host):
     Fake.driver = doc(**{**CURRENT, META: (OLD, NEW), "libnvidia-compute-580-server": (OLD, NEW)})
     [f], state = gd.check(host, None)
-    assert f["severity"] == "warn" and f["title"] == "NVIDIA driver update on example-gpu: 580.196.07 to 580.211.01"
+    assert f["severity"] == "warn" and f["title"] == "NVIDIA driver update on gpu-host: 580.196.07 to 580.211.01"
     [(path, auth, body)] = Fake.asks
     assert path == "/api/oracle/ask" and auth == "Bearer t0k"
-    assert body["template"] == "gpu-driver-upgrade" and body["key"] == f"driver-watch:example-gpu:update:{NEW.lower()}"
-    assert body["params"] == {"host": "example-gpu", "packages": [META, "libnvidia-compute-580-server"], "installed": "580.196.07", "candidate": "580.211.01", "loaded": "580.196.07"}
+    assert body["template"] == "gpu-driver-upgrade" and body["key"] == f"driver-watch:gpu-host:update:{NEW.lower()}"
+    assert body["params"] == {"host": "gpu-host", "packages": [META, "libnvidia-compute-580-server"], "installed": "580.196.07", "candidate": "580.211.01", "loaded": "580.196.07"}
     assert len(body["op"]) == 32 and body["op"] == gd.op_id(body["key"]) and int(body["op"], 16) >= 0
     assert state == {"posted": [body["key"]]}
 
@@ -85,10 +85,10 @@ def test_an_update_files_one_upgrade_card_for_the_driver_packages_only(host):
 def test_a_mismatch_alone_files_a_reload_card(host):
     Fake.driver = doc(loaded="580.126.20", **CURRENT)
     [f], _ = gd.check(host, None)
-    assert f["title"].startswith("NVIDIA module on example-gpu is 580.126.20")
+    assert f["title"].startswith("NVIDIA module on gpu-host is 580.126.20")
     [(_, _, body)] = Fake.asks
-    assert body["template"] == "gpu-driver-reload" and body["key"] == "driver-watch:example-gpu:reload:580.126.20-580.196.07"
-    assert body["params"] == {"host": "example-gpu", "loaded": "580.126.20", "installed": "580.196.07"}
+    assert body["template"] == "gpu-driver-reload" and body["key"] == "driver-watch:gpu-host:reload:580.126.20-580.196.07"
+    assert body["params"] == {"host": "gpu-host", "loaded": "580.126.20", "installed": "580.196.07"}
 
 
 def test_an_update_with_a_mismatch_is_one_upgrade_post(host):
@@ -128,7 +128,7 @@ def test_a_failed_post_is_a_warning_and_is_retried_the_next_night(host):
     Fake.driver = doc(**{**CURRENT, META: (OLD, NEW)})
     Fake.ask_status = 500
     found, state = gd.check(host, None)
-    assert [f["title"].split(":")[0] for f in found] == ["NVIDIA driver update on example-gpu", "GPU driver card not filed"]
+    assert [f["title"].split(":")[0] for f in found] == ["NVIDIA driver update on gpu-host", "GPU driver card not filed"]
     assert all(f["severity"] == "warn" for f in found) and state == {"posted": []}
     Fake.ask_status = 200
     found, state = gd.check(host, state)

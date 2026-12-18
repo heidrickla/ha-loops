@@ -1,6 +1,6 @@
 """The NVIDIA driver check: a held driver package with a newer candidate, or a loaded kernel
 module that is not the installed driver. Reads the host's gpumonitor `/v1/driver`, and files each new
-finding once as a service ask on the AI Console (which opens the Run card). The public example uses a fixed host label for the Console templates."""
+finding once as a service ask on the AI Console (which opens the Run card). Rules ported from driver-watch."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import urllib.parse
 import urllib.request
 
 CHECK = "gpu_driver"
-HOST = "example-gpu"
+DEFAULT_HOST = "gpu-host"
 TIMEOUT_S = 30
 
 
@@ -49,8 +49,14 @@ def _version_key(v: str) -> list[int]:
     return [int(s) for s in re.split(r"\D+", v) if s]
 
 
-def _card_key(kind: str, version: str) -> str:
-    return f"driver-watch:{HOST}:{kind}:" + re.sub(r"[^a-z0-9:._-]", "_", version.lower())
+def _host(doc: dict) -> str:
+    """The host name the driver endpoint reports, limited to name characters."""
+    name = doc.get("host")
+    return name if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", name) else DEFAULT_HOST
+
+
+def _card_key(host: str, kind: str, version: str) -> str:
+    return f"driver-watch:{host}:{kind}:" + re.sub(r"[^a-z0-9:._-]", "_", version.lower())
 
 
 def findings_from(doc: dict) -> list[dict]:
@@ -60,18 +66,19 @@ def findings_from(doc: dict) -> list[dict]:
     pick = next((p for p in newer if _is_meta(p["package"])), None) or max(newer, key=lambda p: _version_key(p["candidate"]), default=None)
     loaded = doc.get("loaded") if isinstance(doc.get("loaded"), str) else None
     out: list[dict] = []
+    host = _host(doc)
     if pick:
-        params = {"host": HOST, "packages": [p["package"] for p in newer], "installed": upstream(pick["installed"]), "candidate": upstream(pick["candidate"])}
+        params = {"host": host, "packages": [p["package"] for p in newer], "installed": upstream(pick["installed"]), "candidate": upstream(pick["candidate"])}
         if loaded:
             params["loaded"] = loaded
-        title = f"NVIDIA driver update on {HOST}: {params['installed']} to {params['candidate']}"
-        out.append({"key": _card_key("update", pick["candidate"]), "template": "gpu-driver-upgrade", "params": params, "title": title})
+        title = f"NVIDIA driver update on {host}: {params['installed']} to {params['candidate']}"
+        out.append({"key": _card_key(host, "update", pick["candidate"]), "template": "gpu-driver-upgrade", "params": params, "title": title})
         return out
     meta = next((p for p in held if _is_meta(p["package"]) and _has_version(p.get("installed"))), None)
     if loaded and meta and loaded != upstream(meta["installed"]):
         installed = upstream(meta["installed"])
-        title = f"NVIDIA module on {HOST} is {loaded}, the installed driver is {installed}"
-        out.append({"key": _card_key("reload", f"{loaded}-{installed}"), "template": "gpu-driver-reload", "params": {"host": HOST, "loaded": loaded, "installed": installed}, "title": title})
+        title = f"NVIDIA module on {host} is {loaded}, the installed driver is {installed}"
+        out.append({"key": _card_key(host, "reload", f"{loaded}-{installed}"), "template": "gpu-driver-reload", "params": {"host": host, "loaded": loaded, "installed": installed}, "title": title})
     return out
 
 

@@ -11,9 +11,10 @@ Install and open Loops using the [README](../README.md). The app's [documentatio
 | HVAC energy per cooling degree-day | `hvac_zones`, `outdoor_temperature` | |
 | NVIDIA driver update or loaded-module mismatch | `gpu_driver_url` | |
 | Agent-memory candidate review | `memory_url` | |
-| A collector service's weekday run | `gpu_driver_url` | empty | GPU host monitor's read-only `/v1/driver` URL; enables the NVIDIA driver check |
-| `console_url`, `console_token` | empty | optional AI Console connection; files one card per finding. The public example uses the fixed template host `example-gpu` |
-| `collector_url` | |
+| NVIDIA driver cards on an AI Console | `gpu_driver_url`, with `console_url` and `console_token` | |
+| A collector service's weekday run | `collector_url` | |
+| Backup sweep (removes backups) | `backup_sweep_days` | |
+| Heartbeat to a receiver | `heartbeat_url`, `heartbeat_token` | |
 | Automations failing at run time, entities automations use gone unavailable, custom integrations using a removed API | installing the companion integrations that publish them | their sensors: one never seen is silent, one seen before whose sensors are gone is a failed check |
 | Agent Harness Performance Tracker regressions | installing the integration | its regression sensor |
 
@@ -54,10 +55,6 @@ Only `run_at` and `notify_target` show in the form; the rest are under "Show unu
 | `heartbeat_url`, `heartbeat_token` | empty | a heartbeat receiver's ping URL for this job and its bearer token; each nightly run that finishes posts to the URL, one that raises posts to `<url>/fail` with the exception's type. Both set turns it on |
 
 The add-on reads the Supervisor's information endpoints and Core log over its Unix socket. The backup sweep removes backups through Home Assistant's own `backup/delete` websocket command.
-
-## Migrating a UTC schedule
-
-`run_at` now uses Home Assistant's time zone. To keep the same run time as 0.13, convert the old UTC time to your local time and save that value before starting the update. The backup sweep is optional. Set `backup_sweep_days` if you want Loops to remove older local backups that were made outside the automatic schedule.
 
 ## Endpoints
 

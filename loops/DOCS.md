@@ -17,7 +17,7 @@ The checks below need a service of their own. Each is off until the option that 
 | A collector service's weekday run | `collector_url` | |
 | NVIDIA driver update or module mismatch on a GPU host | `gpu_driver_url`, with `console_url` and `console_token` to file cards | |
 | Backup sweep (removes backups) | `backup_sweep_days` | |
-| Heartbeat to a receiver such as estate-heartbeat | `heartbeat_url` and `heartbeat_token` | |
+| Heartbeat to a receiver | `heartbeat_url` and `heartbeat_token` | |
 | Companion integrations' findings (automations failing at run time, entities automations use gone unavailable, custom integrations using a removed API) and Agent Harness Performance Tracker regressions | installing the integration | its sensors, by the attributes only it sets |
 
 | Severity | Meaning |
