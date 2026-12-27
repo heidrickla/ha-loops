@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.22.0
+
+- The options collector check and its `collector_url` option are gone.
+
 ## 0.21.0
 
 - The dashboard uses airgap-theme 1.4.0: stronger progress and status colors in dark and light mode, with a green status color.

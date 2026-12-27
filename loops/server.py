@@ -44,7 +44,7 @@ import overrides as ov
 import page
 from zoneinfo import ZoneInfo
 
-VERSION = "0.21.0"
+VERSION = "0.22.0"
 LOG = logging.getLogger("loops")
 # A run more than this after its slot is skipped, not replayed: a restart or a paused VM must not
 # run the nightly checks in the middle of the day.
@@ -745,8 +745,8 @@ class Loops:
         top = sorted(run["findings"], key=lambda f: {"action": 0, "warn": 1, "info": 2}.get(f["severity"], 3))
         lines = [f"{c['action']} action, {c['warn']} warn, {c['info']} info; {run['overrides']} overrides yesterday"]
         lines += [f"- {f['title']}" for f in top[:4]]
-        # The memory review, the options collector and the backup sweep have their own lines, so a busy night does not push them out of the top four.
-        lines += [f"- {f['title']}" for f in top[4:] if f["check"] in ("memory_review", "options_collector", "backup_sweep") or f["check"].startswith("network")]
+        # The memory review and the backup sweep have their own lines, so a busy night does not push them out of the top four.
+        lines += [f"- {f['title']}" for f in top[4:] if f["check"] in ("memory_review", "backup_sweep") or f["check"].startswith("network")]
         code = self.api.post_core(f"/services/notify/{target}", {"title": "Loops: nightly checks", "message": "\n".join(lines)})
         if code >= 300:
             LOG.warning("notify %s answered %s", target, code)
@@ -1049,7 +1049,6 @@ def main(argv: list[str] | None = None) -> int:
     on = {
         "Uptime Kuma": "on" if loops.options.get("kuma_api_key") else "off (set kuma_api_key)",
         "agent memory": "on" if checks.memory_url(loops.options) else "off (set memory_url)",
-        "options collector": "on" if checks.collector_url(loops.options) else "off (set collector_url)",
         "GPU driver": "on" if loops.options.get("gpu_driver_url") else "off (set gpu_driver_url)",
         "UniFi network": "on" if nw.status(loops.options) == "on" else "off (set unifi_username and unifi_password)",
         "HVAC per degree-day": "on" if loops.options.get("hvac_zones") else "off (set hvac_zones)",

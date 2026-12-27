@@ -27,7 +27,7 @@ jobs:
           python -m venv "$RUNNER_TEMP/venv"
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet "ruff==0.15.21" "yamllint==1.35.1" \
-            "shellcheck-py==0.10.0.1" "pytest==8.3.4" "hypothesis==6.170.15"
+            "shellcheck-py==0.10.0.1" "pytest==8.3.4" "pytest-xdist==3.8.0" "hypothesis==6.170.15"
 
       - name: ruff
         timeout-minutes: 15
@@ -50,7 +50,7 @@ jobs:
       # server are tested against a fake Supervisor. The image builds run on GitHub.
       - name: Tests
         timeout-minutes: 15
-        run: python -m pytest --durations=15 --junitxml=reports/junit-1.xml -q tests
+        run: python -m pytest -n 4 --durations=15 --junitxml=reports/junit-1.xml -q tests
 
       # each test's time and result, kept whatever the outcome: the forge shows no job log
       - name: test results

@@ -35,9 +35,6 @@ configuration:
   memory_url:
     name: Agent memory URL
     description: Optional. An agent-memory service whose nightly candidate review the run reports from its /health. Empty turns the check off.
-  collector_url:
-    name: Options collector URL
-    description: Optional. An options collector whose weekday run the check reads from /runs. Empty turns the check off.
   gpu_driver_url:
     name: GPU driver URL
     description: >-

@@ -9,7 +9,6 @@ import json
 import ssl
 import subprocess
 import sys
-import threading
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -161,15 +160,12 @@ class FakeUnifi(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def unifi():
+def unifi(run_server):
     FakeUnifi.docs = copy.deepcopy(DOCS)
     FakeUnifi.fail = set()
     FakeUnifi.logouts = []
-    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeUnifi)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{server.server_address[1]}"
-    server.shutdown()
-    server.server_close()
+    with run_server(ThreadingHTTPServer(("127.0.0.1", 0), FakeUnifi)) as server:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
 
 
 def opts(url, **extra):
@@ -484,7 +480,7 @@ def test_the_nightly_run_reports_network_items_and_serves_them(supervisor, unifi
 
 
 @pytest.fixture
-def tls_unifi(tmp_path):
+def tls_unifi(tmp_path, run_server):
     """The fake controller on https with a self-signed certificate, as the gateway serves."""
 
     def ossl(*args):
@@ -500,11 +496,9 @@ def tls_unifi(tmp_path):
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(tmp_path / "c.pem", tmp_path / "k.pem")
     server.socket = ctx.wrap_socket(server.socket, server_side=True)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
     pem = (tmp_path / "c.pem").read_text()
-    yield f"https://127.0.0.1:{server.server_address[1]}", hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
-    server.shutdown()
-    server.server_close()
+    with run_server(server):
+        yield f"https://127.0.0.1:{server.server_address[1]}", hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
 
 
 NO_CAMERAS = {k for k in FIRST if not k.startswith("camera_network:")}  # nw.check alone reads no Protect devices

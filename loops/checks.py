@@ -18,7 +18,6 @@ import re
 import socket
 import urllib.error
 import urllib.request
-from zoneinfo import ZoneInfo
 
 import gpu_driver
 
@@ -578,93 +577,6 @@ def memory_review(url: str, now: dt.datetime) -> list[dict]:
     return [finding("memory_review", "info", summary, "", block)]
 
 
-COLLECTOR_AT = dt.time(16, 20)
-COLLECTOR_WINDOW = dt.timedelta(hours=3)
-COLLECTOR_FAILED_MAX = 0.05
-
-
-def collector_url(options: dict) -> str:
-    """The options collector; absent or empty turns the check off."""
-    return str(options.get("collector_url") or "").strip()
-
-
-def collector_due(now: dt.datetime) -> dt.datetime:
-    """The latest weekday 16:20 America/New_York whose 3-hour window has closed by `now`, in UTC."""
-    ny = ZoneInfo("America/New_York")
-    day = now.astimezone(ny).date()
-    while True:
-        at = dt.datetime.combine(day, COLLECTOR_AT, tzinfo=ny)
-        if day.weekday() < 5 and at + COLLECTOR_WINDOW <= now:
-            return at.astimezone(dt.UTC)
-        day -= dt.timedelta(days=1)
-
-
-def _run_start(run: dict) -> dt.datetime:
-    return dt.datetime.fromisoformat(run["started_at"]).astimezone(dt.UTC)
-
-
-COLLECTING = "collecting from Cboe"
-
-
-def _collection_state(url: str) -> tuple[str | None, str]:
-    """The collector's `/status` `collection`: ("disabled", reason), ("on", ""), or (None, why it is unknown)."""
-    try:
-        with urllib.request.urlopen(f"{url.rstrip('/')}/status", timeout=30) as resp:
-            collection = json.load(resp).get("collection")
-    except (OSError, ValueError, AttributeError) as err:
-        return None, f"{url}/status: {type(err).__name__}: {err}"
-    if collection == COLLECTING:
-        return "on", ""
-    if isinstance(collection, str) and (collection == "disabled" or collection.startswith("disabled:")):
-        return "disabled", collection.removeprefix("disabled").removeprefix(":").strip()
-    return None, f"{url}/status collection is {collection!r}"
-
-
-def options_collector(url: str, now: dt.datetime) -> list[dict]:
-    """The nightly options collector's weekday run, from its `/runs`, once its `/status` `collection` says it
-    is collecting. Disabled is a known state: info with the reason, no run expected. An unreadable or unknown
-    state is a warning of its own. Warn when the most recent due run is missing, aborted or failed on more than
-    5% of the symbols it tried, or the runs cannot be read. A holiday run that only deduplicated is a good run.
-    A day before the collector's first run is not due."""
-    if not url:
-        return []
-    state, why = _collection_state(url)
-    if state is None:
-        return [finding("options_collector", "warn", "Options collector: collector state unknown", why, None)]
-    if state == "disabled":
-        return [finding("options_collector", "info", "Options collector: collection disabled", why, None)]
-    due = collector_due(now)
-    day = due.astimezone(ZoneInfo("America/New_York")).date().isoformat()
-    try:
-        with urllib.request.urlopen(f"{url.rstrip('/')}/runs", timeout=30) as resp:
-            runs = json.load(resp)
-        runs = [r for r in runs if isinstance(r, dict) and r.get("started_at")]
-    except (OSError, ValueError) as err:
-        return [finding("options_collector", "warn", f"Options collector: could not look ({type(err).__name__})", f"{url}/runs for {day}: {err}", None)]
-    starts = [_run_start(r) for r in runs]
-    if not starts or min(starts) > due + COLLECTOR_WINDOW:
-        since = min(starts).strftime("%Y-%m-%d %H:%M UTC") if starts else "no run yet"
-        return [finding("options_collector", "info", f"Options collector: nothing due for {day} (collecting since {since})", "", None)]
-    kept = [r for r, s in zip(runs, starts, strict=True) if r.get("kind") != "manual"]
-    inside = [r for r in kept if due <= _run_start(r) <= due + COLLECTOR_WINDOW]
-    if not inside:
-        later = [r for r in kept if _run_start(r) > due + COLLECTOR_WINDOW]
-        detail = f"no run started between {due:%H:%M} and {(due + COLLECTOR_WINDOW):%H:%M} UTC"
-        if later:
-            detail += f"; the next, a {later[0].get('kind')} run, started {later[0]['started_at']}"
-        return [finding("options_collector", "warn", f"Options collector: no run for {day}", detail, {"due": due.isoformat()})]
-    run = inside[-1]
-    attempted = int(run.get("symbols") or 0) - int(run.get("not_attempted") or 0)
-    failed = int(run.get("failed") or 0)
-    summary = f"{run.get('symbols')} symbols, {run.get('written')} written, {run.get('deduped')} deduped, {failed} failed, {run.get('not_attempted')} not attempted"
-    sample = ", ".join((run.get("failed_symbols") or [])[:10])
-    if run.get("aborted"):
-        return [finding("options_collector", "warn", f"Options collector: run for {day} aborted", f"{summary}; {run.get('note')}; failed {sample}", run)]
-    if attempted <= 0 or failed > COLLECTOR_FAILED_MAX * attempted:
-        return [finding("options_collector", "warn", f"Options collector: {failed} of {attempted} symbols failed for {day}", f"{summary}; failed {sample}", run)]
-    return [finding("options_collector", "info", f"Options collector: {day} run ok", summary, run)]
-
-
 def run_all(api: Api, options: dict, state: dict, now: dt.datetime) -> tuple[list[dict], dict]:
     """Every check, each failure of a check becoming its own finding rather than stopping the run."""
     findings: list[dict] = []
@@ -708,9 +620,8 @@ def run_all(api: Api, options: dict, state: dict, now: dt.datetime) -> tuple[lis
         findings.append(finding("kuma_down", "warn", f"check kuma_down failed: {type(unread).__name__}: {unread}"))
     else:
         findings += guard("kuma_down", kuma_down, kuma, key, ignore)
-    memory, collector = memory_url(options), collector_url(options)
+    memory = memory_url(options)
     findings += guard("memory_review", memory_review, memory, now)
-    findings += guard("options_collector", options_collector, collector, now)
     try:
         out, new_state["gpu_driver"] = gpu_driver.check(options, state.get("gpu_driver"))
         findings += out
@@ -719,7 +630,6 @@ def run_all(api: Api, options: dict, state: dict, now: dt.datetime) -> tuple[lis
     new_state["optional"] = {
         "uptime_kuma": (f"on, {kuma}" if kuma else "kuma_api_key set, no kuma_url") if key else "off",
         "agent_memory": "on" if memory else "off",
-        "options_collector": "on" if collector else "off",
         "gpu_driver": ("on, cards filed" if all(gpu_driver.console(options)) else "on, no cards (set console_url and console_token)") if gpu_driver.driver_url(options) else "off",
     }
     return findings, new_state

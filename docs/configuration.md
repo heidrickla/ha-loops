@@ -12,7 +12,6 @@ Install and open Loops using the [README](../README.md). The app's [documentatio
 | NVIDIA driver update or loaded-module mismatch | `gpu_driver_url` | |
 | Agent-memory candidate review | `memory_url` | |
 | NVIDIA driver cards on an AI Console | `gpu_driver_url`, with `console_url` and `console_token` | |
-| A collector service's weekday run | `collector_url` | |
 | Backup sweep (removes backups) | `backup_sweep_days` | |
 | Heartbeat to a receiver | `heartbeat_url`, `heartbeat_token` | |
 | Automations failing at run time, entities automations use gone unavailable, custom integrations using a removed API | installing the companion integrations that publish them | their sensors: one never seen is silent, one seen before whose sensors are gone is a failed check |
@@ -50,7 +49,6 @@ Only `run_at` and `notify_target` show in the form; the rest are under "Show unu
 | `memory_url` | empty | an agent-memory service whose nightly candidate review is reported |
 | `gpu_driver_url` | empty | GPU host monitor's read-only `/v1/driver` URL; enables the NVIDIA driver check |
 | `console_url`, `console_token` | empty | optional AI Console connection; files a card once per new driver finding |
-| `collector_url` | empty | a collector service whose `/runs` the nightly run reads to check its weekday run |
 | `api_peers` | empty | other add-ons' host names that may read the API and start a run, such as `a0d7b954-ssh` |
 | `heartbeat_url`, `heartbeat_token` | empty | a heartbeat receiver's ping URL for this job and its bearer token; each nightly run that finishes posts to the URL, one that raises posts to `<url>/fail` with the exception's type. Both set turns it on |
 

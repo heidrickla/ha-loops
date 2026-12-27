@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import sys
-import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import ClassVar
@@ -55,14 +54,11 @@ class Fake(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def host():
+def host(run_server):
     Fake.driver, Fake.ask_status, Fake.asks = doc(**CURRENT), 200, []
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{server.server_address[1]}"
-    yield {"gpu_driver_url": f"{base}/v1/driver", "console_url": base, "console_token": "t0k"}
-    server.shutdown()
-    server.server_close()
+    with run_server(ThreadingHTTPServer(("127.0.0.1", 0), Fake)) as server:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        yield {"gpu_driver_url": f"{base}/v1/driver", "console_url": base, "console_token": "t0k"}
 
 
 def test_a_current_driver_is_no_finding(host):

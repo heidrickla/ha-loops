@@ -9,6 +9,7 @@ import datetime as dt
 import io
 import json
 import os
+import pickle
 import subprocess
 import tempfile
 import sys
@@ -76,6 +77,22 @@ SUPERVISOR = {
 CORE_LOG = "2026-09-19 03:12:01.123 ERROR (Thread-7) [pychromecast.socket_client] Failed\n2026-09-19 03:12:02.000 WARNING (MainThread) [homeassistant.components.zha] slow\n2026-09-19 03:12:03.000 INFO (MainThread) [homeassistant.setup] fine\n"
 
 
+def supervisor_reply(path: str) -> tuple[int, bytes, str]:
+    """The fake Supervisor's replies, shared by the socket and in-process transports."""
+    if path == "/core/logs":
+        return 200, CORE_LOG.encode(), "text/plain"
+    if path.startswith("/core/api/logbook/"):
+        doc = LOGBOOK
+    elif path not in SUPERVISOR:
+        return 404, b"", ""
+    elif SUPERVISOR[path] is None:  # Core not answering behind the Supervisor's proxy
+        return 502, b"", ""
+    else:
+        data = SUPERVISOR[path]
+        doc = data if path.startswith("/core/api") else {"result": "ok", "data": data}
+    return 200, json.dumps(doc).encode(), "application/json"
+
+
 class FakeSupervisor(BaseHTTPRequestHandler):
     posted: ClassVar[list] = []
     paths: ClassVar[list] = []
@@ -90,26 +107,14 @@ class FakeSupervisor(BaseHTTPRequestHandler):
             self.send_response(401)
             self.end_headers()
             return
-        if path == "/core/logs":
-            body, ctype = CORE_LOG.encode(), "text/plain"
-        elif path.startswith("/core/api/logbook/"):
-            body, ctype = json.dumps(LOGBOOK).encode(), "application/json"
-        elif path in SUPERVISOR and SUPERVISOR[path] is None:  # Core not answering behind the Supervisor's proxy
-            self.send_response(502)
-            self.end_headers()
-            return
-        elif path in SUPERVISOR:
-            doc = SUPERVISOR[path]
-            body, ctype = json.dumps(doc if path.startswith("/core/api") else {"result": "ok", "data": doc}).encode(), "application/json"
-        else:
-            self.send_response(404)
-            self.end_headers()
-            return
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
+        status, body, ctype = supervisor_reply(path)
+        self.send_response(status)
+        if status == 200:
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if body:
+            self.wfile.write(body)
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
@@ -680,12 +685,9 @@ class FakeMemory(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def memory():
-    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeMemory)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{server.server_address[1]}"
-    server.shutdown()
-    server.server_close()
+def memory(run_server):
+    with run_server(ThreadingHTTPServer(("127.0.0.1", 0), FakeMemory)) as server:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
 
 
 RAN = {"at": "2026-09-20T03:00:40+00:00", "version": "review-v1", "reviewed": 30, "forgotten": {"duplicate": 9, "session-state": 3}, "kept": 18, "failed": 0, "error": None, "review_at": "03:00"}
@@ -727,151 +729,10 @@ def test_the_memory_review_line_survives_a_busy_night(supervisor, memory, tmp_pa
     assert "- Memory review: 12 forgotten (9 duplicate, 3 session state), 18 candidates left for agents" in FakeSupervisor.posted[-1][1]["message"]
 
 
-class FakeCollector(BaseHTTPRequestHandler):
-    runs: ClassVar[list] = []
-    status: ClassVar[object] = {"collection": "collecting from Cboe", "next_run": "2026-09-21T20:20:00Z"}
-
-    def log_message(self, *a):
-        pass
-
-    def do_GET(self):
-        body = {"/runs": FakeCollector.runs, "/status": FakeCollector.status}.get(self.path)
-        out = json.dumps(body).encode()
-        self.send_response(200 if self.path in ("/runs", "/status") else 404)
-        self.send_header("Content-Length", str(len(out)))
-        self.end_headers()
-        self.wfile.write(out)
-
-
-@pytest.fixture
-def collector():
-    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeCollector)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{server.server_address[1]}"
-    server.shutdown()
-    server.server_close()
-
-
-def crun(started, kind="scheduled", **kw):
-    return {
-        "id": started,
-        "kind": kind,
-        "started_at": started,
-        "finished_at": started,
-        "symbols": 521,
-        "written": 521,
-        "deduped": 0,
-        "failed": 0,
-        "not_attempted": 0,
-        "aborted": False,
-        "bytes": 1,
-        "stored_bytes": 1,
-        "failed_symbols": [],
-        "note": None,
-        **kw,
-    }
-
-
-# NOW is Sunday 2026-09-20 03:30 UTC, Saturday evening in New York: the run due is Friday the 18th, 16:20 EDT.
-FRIDAY = "2026-09-18T20:20:00Z"
-
-
-def test_the_due_run_is_the_latest_weekday_whose_window_closed():
-    due = checks.collector_due
-    utc = dt.UTC
-    assert due(NOW) == dt.datetime(2026, 9, 18, 20, 20, tzinfo=utc)
-    assert due(dt.datetime(2026, 9, 22, 3, 30, tzinfo=utc)) == dt.datetime(2026, 9, 21, 20, 20, tzinfo=utc), "Tuesday 03:30 UTC is Monday evening"
-    assert due(dt.datetime(2026, 9, 21, 20, 30, tzinfo=utc)) == dt.datetime(2026, 9, 18, 20, 20, tzinfo=utc), "a run still inside its window is not yet due"
-    assert due(dt.datetime(2026, 9, 21, 23, 20, tzinfo=utc)) == dt.datetime(2026, 9, 21, 20, 20, tzinfo=utc)
-    assert due(dt.datetime(2026, 12, 8, 3, 30, tzinfo=utc)) == dt.datetime(2026, 12, 7, 21, 20, tzinfo=utc), "EST runs at 21:20 UTC"
-
-
-def test_a_good_run_is_info_and_a_holiday_run_of_only_duplicates_is_too(collector):
-    FakeCollector.runs = [crun("2026-09-17T20:20:03Z"), crun("2026-09-18T20:20:02Z")]
-    [f] = checks.options_collector(collector, NOW)
-    assert f["severity"] == "info" and f["title"] == "Options collector: 2026-09-18 run ok"
-    FakeCollector.runs = [crun("2026-09-17T20:20:03Z"), crun(FRIDAY, written=0, deduped=521)]
-    [f] = checks.options_collector(collector, NOW)
-    assert f["severity"] == "info" and "521 deduped" in f["detail"]
-
-
-def test_a_missed_day_warns_and_a_manual_run_does_not_count(collector):
-    FakeCollector.runs = [crun("2026-09-17T20:20:03Z"), crun("2026-09-18T20:40:00Z", kind="manual")]
-    [f] = checks.options_collector(collector, NOW)
-    assert f["severity"] == "warn" and f["title"] == "Options collector: no run for 2026-09-18"
-    FakeCollector.runs = [crun("2026-09-17T20:20:03Z"), crun("2026-09-19T14:00:00Z", kind="catch-up")]
-    [f] = checks.options_collector(collector, NOW)
-    assert f["severity"] == "warn" and "catch-up run, started 2026-09-19T14:00:00Z" in f["detail"]
-    FakeCollector.runs = [crun("2026-09-17T20:20:03Z"), crun("2026-09-18T23:30:00Z")]
-    [f] = checks.options_collector(collector, NOW)
-    assert f["severity"] == "warn", "a run started after the window closed is late"
-
-
-def test_an_aborted_run_and_more_than_five_percent_failed_warn(collector):
-    FakeCollector.runs = [crun("2026-09-17T20:20:03Z"), crun(FRIDAY, aborted=True, written=100, failed=3, not_attempted=418, note="stopped on three consecutive 403")]
-    [f] = checks.options_collector(collector, NOW)
-    assert f["severity"] == "warn" and f["title"] == "Options collector: run for 2026-09-18 aborted"
-    FakeCollector.runs = [crun(FRIDAY, written=494, failed=27, failed_symbols=["ABC"])]
-    [f] = checks.options_collector(collector, NOW)
-    assert f["severity"] == "warn" and f["title"] == "Options collector: 27 of 521 symbols failed for 2026-09-18"
-    FakeCollector.runs = [crun(FRIDAY, written=495, failed=26)]
-    [f] = checks.options_collector(collector, NOW)
-    assert f["severity"] == "info", "26 of 521 is under 5%"
-
-
-def test_the_failure_share_is_of_the_symbols_attempted(collector):
-    FakeCollector.runs = [crun(FRIDAY, symbols=521, written=20, failed=2, not_attempted=499)]
-    [f] = checks.options_collector(collector, NOW)
-    assert f["severity"] == "warn", "2 of 22 attempted is over 5%"
-
-
-def test_a_day_before_the_collectors_first_run_is_not_due(collector):
-    FakeCollector.runs = [crun("2026-09-19T13:17:25Z", kind="manual", symbols=1)]
-    [f] = checks.options_collector(collector, NOW)
-    assert f["severity"] == "info" and f["title"] == "Options collector: nothing due for 2026-09-18 (collecting since 2026-09-19 13:17 UTC)"
-    FakeCollector.runs = []
-    [f] = checks.options_collector(collector, NOW)
-    assert f["severity"] == "info" and "no run yet" in f["title"]
-
-
-def test_an_unreadable_collector_is_could_not_look_and_empty_turns_it_off(supervisor):
-    assert checks.collector_url({}) == "" and checks.collector_url({"collector_url": ""}) == ""
-    assert checks.options_collector("", NOW) == []
-    [f] = checks.options_collector("http://127.0.0.1:9", NOW)
-    assert f["severity"] == "warn" and f["title"] == "Options collector: collector state unknown"
+def test_a_leftover_collector_option_is_ignored(supervisor):
     api = checks.Api("test-token", base=supervisor)
     findings, _ = checks.run_all(api, options(collector_url="http://127.0.0.1:9"), {}, NOW)
-    assert [f["severity"] for f in findings if f["check"] == "options_collector"] == ["warn"]
-
-
-def test_a_disabled_collector_is_info_with_its_reason_and_no_missed_run(collector):
-    FakeCollector.runs = [crun("2026-09-17T20:20:03Z")]
-    FakeCollector.status = {"collection": "disabled: Cboe policy change", "next_run": None}
-    try:
-        [f] = checks.options_collector(collector, NOW)
-    finally:
-        FakeCollector.status = {"collection": "collecting from Cboe", "next_run": "2026-09-21T20:20:00Z"}
-    assert f["severity"] == "info" and f["title"] == "Options collector: collection disabled"
-    assert "Cboe policy change" in f["detail"]
-
-
-def test_an_unknown_or_missing_collection_state_is_a_warning_of_its_own(collector):
-    FakeCollector.runs = [crun(FRIDAY)]
-    try:
-        for status in ({"collection": "paused"}, {}, {"collection": None}, ["not", "an", "object"]):
-            FakeCollector.status = status
-            [f] = checks.options_collector(collector, NOW)
-            assert f["severity"] == "warn" and f["title"] == "Options collector: collector state unknown", status
-    finally:
-        FakeCollector.status = {"collection": "collecting from Cboe", "next_run": "2026-09-21T20:20:00Z"}
-
-
-def test_the_collector_line_survives_a_busy_night(supervisor, memory, collector, tmp_path):
-    FakeMemory.health = {"candidates": 18, "candidate_review": RAN}
-    FakeCollector.runs = [crun(FRIDAY, aborted=True, note="stopped")]
-    loops = srv.Loops(options(memory_url=memory, collector_url=collector), str(tmp_path), api=checks.Api("test-token", base=supervisor), now=lambda: NOW)
-    loops.run_once()
-    assert "- Options collector: run for 2026-09-18 aborted" in FakeSupervisor.posted[-1][1]["message"]
+    assert not [f for f in findings if "collector" in f["check"] or "ollector" in f["title"]]
 
 
 class StatsSocket:
@@ -982,8 +843,23 @@ def zone(monkeypatch):
     return use
 
 
+class SchedulerApi(checks.Api):
+    """Keep the real API parsing when a clock simulation does not need a socket."""
+
+    def _send(self, method, path, body=None, content_type=None):
+        assert method == "GET"
+        status, reply, _ = supervisor_reply(path.split("?")[0])
+        return status, reply
+
+
+@pytest.fixture
+def scheduler_api():
+    return SchedulerApi("test-token", base="http://supervisor.test")
+
+
 def scheduled(supervisor, tmp_path, clock: Clock, last_run: dt.datetime | None = None, **extra) -> srv.Loops:
-    loops = srv.Loops(options(**{"notify_target": "", **extra}), str(tmp_path), api=checks.Api("test-token", base=supervisor), now=clock)
+    api = supervisor if isinstance(supervisor, checks.Api) else checks.Api("test-token", base=supervisor)
+    loops = srv.Loops(options(**{"notify_target": "", **extra}), str(tmp_path), api=api, now=clock)
     if last_run is not None:
         loops.store.save_state({"last_run": last_run.isoformat(timespec="seconds")})
     return loops
@@ -1237,6 +1113,29 @@ def local_instant(y: int, mo: int, d: int, h: int, mi: int = 0, sec: int = 0, us
     return dt.datetime(y, mo, d, h, mi, sec, us, tzinfo=ha_zone()).astimezone(dt.UTC)
 
 
+@contextlib.contextmanager
+def state_parsed_once_per_write(store):
+    """The scheduler reads state.json at every tick, thousands of times between two writes. Read and check the file
+    once after each write and give every later read its own copy of that document."""
+    real_read, real_write = store._read, store._write
+    held: dict[str, bytes] = {}
+
+    def read(name, default, shape):
+        if name in held:
+            return pickle.loads(held[name])
+        doc = real_read(name, default, shape)
+        if doc is not default:
+            held[name] = pickle.dumps(doc)
+        return doc
+
+    def write(name, doc):
+        held.pop(name, None)
+        real_write(name, doc)
+
+    with mock.patch.object(store, "_read", read), mock.patch.object(store, "_write", write):
+        yield
+
+
 def drive(loops: srv.Loops, clock: Clock, start: dt.datetime, until: dt.datetime, events=(), seed: bool = True) -> tuple[list[str | None], list[dt.datetime]]:
     """Run the scheduler loop itself between two instants; return the slot ids it ran and the instants it ran them."""
     ran: list[str | None] = []
@@ -1256,7 +1155,8 @@ def drive(loops: srv.Loops, clock: Clock, start: dt.datetime, until: dt.datetime
         return real(slot_id, *rest)
 
     loops._run = spy
-    loops.scheduler(FakeStop(clock, until, events))
+    with state_parsed_once_per_write(loops.store):
+        loops.scheduler(FakeStop(clock, until, events))
     return ran, at
 
 
@@ -1298,10 +1198,10 @@ SCENARIOS = [
 
 
 @pytest.mark.parametrize(("name", "tz", "run_at", "start", "until", "events"), SCENARIOS, ids=[s[0] for s in SCENARIOS])
-def test_the_scheduler_ends_every_slot_as_one_run(supervisor, tmp_path, zone, name, tz, run_at, start, until, events):
+def test_the_scheduler_ends_every_slot_as_one_run(scheduler_api, tmp_path, zone, name, tz, run_at, start, until, events):
     zone(tz)
     clock = Clock(local_instant(*start))
-    loops = scheduled(supervisor, tmp_path, clock, run_at=run_at)
+    loops = scheduled(scheduler_api, tmp_path, clock, run_at=run_at)
     start_at, until_at = local_instant(*start), local_instant(*until)
     ran, at = drive(loops, clock, start_at, until_at)
     assert_every_slot_ends_once(loops, ran, expected_slots(loops, start_at, until_at), skipped_ok=[])
@@ -1315,10 +1215,10 @@ def test_the_scheduler_ends_every_slot_as_one_run(supervisor, tmp_path, zone, na
 
 @pytest.mark.parametrize("tz", ["UTC", "America/Chicago"])
 @pytest.mark.parametrize("busy_until_min", [31, 45])
-def test_a_slot_met_by_a_busy_lock_runs_within_the_grace_or_is_recorded(supervisor, tmp_path, zone, tz, busy_until_min):
+def test_a_slot_met_by_a_busy_lock_runs_within_the_grace_or_is_recorded(scheduler_api, tmp_path, zone, tz, busy_until_min):
     zone(tz)
     clock = Clock(local_instant(2026, 9, 20, 1))
-    loops = scheduled(supervisor, tmp_path, clock)
+    loops = scheduled(scheduler_api, tmp_path, clock)
     start, until = local_instant(2026, 9, 20, 1), local_instant(2026, 9, 22, 5)
     events = [(local_instant(2026, 9, 21, 3, 28), loops.lock.acquire), (local_instant(2026, 9, 21, 3, busy_until_min), loops.lock.release)]
     ran, at = drive(loops, clock, start, until, events)
@@ -1329,10 +1229,10 @@ def test_a_slot_met_by_a_busy_lock_runs_within_the_grace_or_is_recorded(supervis
 
 
 @pytest.mark.parametrize("tz", ["UTC", "America/Chicago"])
-def test_a_wake_after_a_pause_records_the_night_it_slept_through(supervisor, tmp_path, zone, tz):
+def test_a_wake_after_a_pause_records_the_night_it_slept_through(scheduler_api, tmp_path, zone, tz):
     zone(tz)
     clock = Clock(local_instant(2026, 9, 20, 1))
-    loops = scheduled(supervisor, tmp_path, clock)
+    loops = scheduled(scheduler_api, tmp_path, clock)
     start, until = local_instant(2026, 9, 20, 1), local_instant(2026, 9, 22, 5)
 
     def jump():
@@ -1343,10 +1243,10 @@ def test_a_wake_after_a_pause_records_the_night_it_slept_through(supervisor, tmp
 
 
 @pytest.mark.parametrize("tz", ["UTC", "America/Chicago"])
-def test_a_tick_just_before_the_slot_does_not_cost_the_night(supervisor, tmp_path, zone, tz):
+def test_a_tick_just_before_the_slot_does_not_cost_the_night(scheduler_api, tmp_path, zone, tz):
     zone(tz)
     clock = Clock(local_instant(2026, 9, 21, 3, 29, 59, 999000))
-    loops = scheduled(supervisor, tmp_path, clock)
+    loops = scheduled(scheduler_api, tmp_path, clock)
     start, until = clock.at, local_instant(2026, 9, 22, 5)
     ran, at = drive(loops, clock, start, until)
     assert_every_slot_ends_once(loops, ran, expected_slots(loops, start, until), skipped_ok=[])
@@ -1398,10 +1298,10 @@ WINDOWS = [("UTC", "03:30", (2026, 9, 21)), ("America/Chicago", "02:30", (2026, 
 @pytest.mark.parametrize("busy", [False, True], ids=["free", "busy"])
 @pytest.mark.parametrize("sequence", SEQUENCES, ids=list(SEQUENCES))
 @pytest.mark.parametrize(("tz", "run_at", "day"), WINDOWS, ids=["UTC", "Chicago-gap", "Chicago-repeat"])
-def test_every_slot_ends_once_whatever_the_clock_does(supervisor, tmp_path, zone, tz, run_at, day, sequence, busy):
+def test_every_slot_ends_once_whatever_the_clock_does(scheduler_api, tmp_path, zone, tz, run_at, day, sequence, busy):
     zone(tz)
     clock = Clock(local_instant(*day, 0))
-    loops = scheduled(supervisor, tmp_path, clock, run_at=run_at)
+    loops = scheduled(scheduler_api, tmp_path, clock, run_at=run_at)
     d = dt.date(*day)
     slot = loops.slot_at(d)
     start = local_instant(*day, 0) - dt.timedelta(hours=23)
@@ -1417,10 +1317,10 @@ def test_every_slot_ends_once_whatever_the_clock_does(supervisor, tmp_path, zone
 
 @pytest.mark.parametrize("tz", ["UTC", "America/Chicago"])
 @pytest.mark.parametrize("minutes_after", [5, 600])
-def test_a_state_from_before_the_ledger_neither_repeats_a_run_nor_reports_a_skip(supervisor, tmp_path, zone, tz, minutes_after):
+def test_a_state_from_before_the_ledger_neither_repeats_a_run_nor_reports_a_skip(scheduler_api, tmp_path, zone, tz, minutes_after):
     zone(tz)
     clock = Clock(local_instant(2026, 9, 21, 3, 35))
-    loops = scheduled(supervisor, tmp_path, clock)
+    loops = scheduled(scheduler_api, tmp_path, clock)
     slot = loops.slot_at(dt.date(2026, 9, 21))
     loops.store.save_state({"last_run": slot.isoformat(timespec="seconds")})  # as 0.14 left it
     start = slot + dt.timedelta(minutes=minutes_after)
@@ -1454,13 +1354,13 @@ def set_offset(clock: TrueClock, offset: dt.timedelta):
 @pytest.mark.parametrize(
     "offset", [dt.timedelta(hours=1), dt.timedelta(days=1), dt.timedelta(days=3), -dt.timedelta(hours=1), -dt.timedelta(days=1), -dt.timedelta(days=3)], ids=["+1h", "+1d", "+3d", "-1h", "-1d", "-3d"]
 )
-def test_a_clock_that_was_off_silences_no_true_night(supervisor, tmp_path, zone, tz, offset, length):
+def test_a_clock_that_was_off_silences_no_true_night(scheduler_api, tmp_path, zone, tz, offset, length):
     """Against true time: after the clock is right again, each true slot has exactly one run in its window,
     whatever the clock read, ahead or behind, for however long."""
     zone(tz)
     start = local_instant(2026, 9, 21, 0)
     clock = TrueClock(start)
-    loops = scheduled(supervisor, tmp_path, clock)
+    loops = scheduled(scheduler_api, tmp_path, clock)
     began = loops.slot_at(dt.date(2026, 9, 22)) + dt.timedelta(minutes=1)  # right after the 22nd's honest run
     ended = began + length
     until = ended + dt.timedelta(days=4)
@@ -1577,14 +1477,12 @@ class FakeReceiver(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def receiver():
-    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeReceiver)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+def receiver(run_server):
     FakeReceiver.pings.clear()
     FakeReceiver.status = 200
     FakeReceiver.location = None
-    yield f"http://127.0.0.1:{server.server_address[1]}/ping/loops-nightly"
-    server.shutdown()
+    with run_server(ThreadingHTTPServer(("127.0.0.1", 0), FakeReceiver)) as server:
+        yield f"http://127.0.0.1:{server.server_address[1]}/ping/loops-nightly"
 
 
 def with_heartbeat(supervisor, tmp_path, clock, url, **extra) -> srv.Loops:

@@ -6,7 +6,6 @@ from __future__ import annotations
 import json
 import socketserver
 import sys
-import threading
 import urllib.error
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -56,14 +55,11 @@ class UnixServer(socketserver.ThreadingUnixStreamServer):
 
 
 @pytest.fixture
-def sock(tmp_path):
+def sock(tmp_path, run_server):
     Handler.seen.clear()
     path = str(tmp_path / "supervisor.sock")
-    server = UnixServer(path, Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield path
-    server.shutdown()
-    server.server_close()
+    with run_server(UnixServer(path, Handler)):
+        yield path
 
 
 def test_a_read_over_the_socket_unwraps_data_and_sends_no_token(sock):

@@ -1,5 +1,5 @@
 name: Loops
-version: "0.21.0"
+version: "0.22.0"
 slug: loops
 description: Nightly health checks of Home Assistant, and the automations people undo by hand
 url: https://github.com/heidrickla/ha-loops
@@ -18,7 +18,7 @@ ingress_port: 8095
 panel_icon: mdi:sync-circle
 panel_title: Loops
 # Everything else is optional and has a default; the checks that need a service of their own
-# (Uptime Kuma, UniFi, agent memory, the options collector, HVAC zones) stay off until it is set.
+# (Uptime Kuma, UniFi, agent memory, HVAC zones) stay off until it is set.
 options:
   run_at: "03:30"
   notify_target: ""
@@ -36,7 +36,6 @@ schema:
   kuma_ignore:
     - str?
   memory_url: str?
-  collector_url: str?
   gpu_driver_url: url?
   console_url: url?
   console_token: password?

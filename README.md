@@ -34,7 +34,7 @@ The next scheduled run is at `run_at`, 03:30 by default, in Home Assistant's tim
 
 - Home Assistant and the Supervisor for updates, reported issues, available disk space, Core log errors, unavailable entities, inaccessible safety devices and locks, low batteries and outdated backups.
 - Automation configurations for missing entities, including automations that use device references. The dashboard counts each automation run once when someone undoes it, even if it changed several entities. It also shows overrides by automation and gaps in the manual-action record.
-- Optional integrations and services for Uptime Kuma monitors, UniFi network findings, Agent Memory reviews, a collector's weekday runs, automation failures, unavailable dependencies, removed integration APIs and regressions reported by Agent Harness Performance Tracker.
+- Optional integrations and services for Uptime Kuma monitors, UniFi network findings, Agent Memory reviews, automation failures, unavailable dependencies, removed integration APIs and regressions reported by Agent Harness Performance Tracker.
 - Optional NVIDIA driver monitoring flags held driver updates and loaded-module mismatches. It can also file one AI Console card per new finding.
 - Optional energy monitoring for HVAC energy per cooling degree-day and trends by zone. The dashboard charts both energy and the weather input behind the comparison.
 
